@@ -51,8 +51,10 @@ def acquire_instance_lock(port: int) -> None:
         try:
             info = json.loads(os.pread(fd, 4096, 0) or b"{}")
         except ValueError:
+            logger.debug("Instance lock file has no readable owner info", exc_info=True)
             info = {}
         os.close(fd)
+        logger.warning("Another instance holds the lock (pid %s, port %s)", info.get("pid"), info.get("port"))
         raise InstanceAlreadyRunning(info.get("port"), info.get("pid"))
     os.ftruncate(fd, 0)
     os.pwrite(fd, json.dumps({"pid": os.getpid(), "port": port}).encode(), 0)
@@ -96,6 +98,7 @@ def focus_existing_instance(port: Optional[int]) -> bool:
         with urllib.request.urlopen(req, timeout=2) as resp:
             return resp.status == 200
     except Exception:
+        logger.debug("Focus request to the running instance failed", exc_info=True)
         return False
 
 
@@ -132,8 +135,8 @@ def wait_until_ready(
             with urllib.request.urlopen(url, timeout=1) as resp:
                 if resp.status == 200:
                     return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Waiting for server readiness: %s", type(exc).__name__)
         if deadline is not None and time.monotonic() >= deadline:
             return False
         time.sleep(interval)

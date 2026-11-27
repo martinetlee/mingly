@@ -5,6 +5,7 @@ Called by ``TelegramConnector``; arguments are stored rows, and sent messages
 are persisted like received ones (``rows_for`` + ``crud.save_message``).
 """
 
+import logging
 import os
 from typing import Optional
 
@@ -16,6 +17,9 @@ from backend.errors import NotAuthenticated
 from backend.telegram import client as tg_client
 from backend.telegram import ids
 from backend.telegram.convert import GENERAL_TOPIC_ID, rows_for
+from backend.telegram.oplog import logged
+
+logger = logging.getLogger(__name__)
 
 ALBUM_MAX = 10  # Telegram's album size limit
 
@@ -26,6 +30,7 @@ _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv"}
 async def _authorized_client():
     client = await tg_client.connected_client()
     if not await client.is_user_authorized():
+        logger.warning("Telegram client is connected but not authorized")
         raise NotAuthenticated()
     return client
 
@@ -63,6 +68,7 @@ async def _persist_sent(conv: Conversation, msgs: list, reply_to_seq: Optional[i
         return saved_ids
 
 
+@logged("send")
 async def send(conv: Conversation, draft: OutgoingMessage) -> list[int]:
     if draft.files:
         return (await send_files(conv, draft)).message_ids
@@ -79,6 +85,7 @@ def _is_document(filename: str) -> bool:
     return ext not in _IMAGE_EXTS and ext not in _VIDEO_EXTS
 
 
+@logged("send_files")
 async def send_files(conv: Conversation, draft: OutgoingMessage) -> SentFiles:
     """Albums: photos/videos grouped together, documents grouped together
     (Telegram can't mix them), at most ALBUM_MAX per album, one request per
@@ -108,6 +115,9 @@ async def send_files(conv: Conversation, draft: OutgoingMessage) -> SentFiles:
                     force_document=as_doc,
                 )
             except Exception as e:
+                logger.warning("send_files: album of %d %s to conversation %s failed (%s)",
+                               len(chunk), "documents" if as_doc else "media", conv.id, type(e).__name__,
+                               exc_info=True)
                 for entry in chunk:
                     entry.update(status="failed", error=str(e))
                 continue
@@ -120,6 +130,9 @@ async def send_files(conv: Conversation, draft: OutgoingMessage) -> SentFiles:
     def _report() -> list[dict]:
         return [{k: e[k] for k in ("filename", "status", "message_id", "error") if k in e} for e in entries]
 
+    failed = sum(1 for e in entries if e["status"] == "failed")
+    logger.info("send_files: conversation %s: %d files, %d sent in %d messages, %d failed",
+                conv.id, len(entries), len(entries) - failed, len(sent_msgs), failed)
     if not sent_msgs:
         raise SendFailed(f"No files were sent: {entries[0].get('error')}", _report())
     saved_ids = await _persist_sent(conv, sent_msgs, reply_seq, draft.topic_id)
@@ -132,17 +145,20 @@ async def send_files(conv: Conversation, draft: OutgoingMessage) -> SentFiles:
     return SentFiles(message_ids=saved_ids, files=_report())
 
 
+@logged("edit_message")
 async def edit_message(conv: Conversation, message: Message, text: str) -> int:
     client = await _authorized_client()
     msg = await client.edit_message(ids.peer_id_of(conv), ids.tg_message_id_of(message), text)
     return (await _persist_sent(conv, [msg], None, None))[0]
 
 
+@logged("delete_messages")
 async def delete_messages(conv: Conversation, messages: list, *, revoke: bool) -> None:
     client = await _authorized_client()
     await client.delete_messages(ids.peer_id_of(conv), [ids.tg_message_id_of(m) for m in messages], revoke=revoke)
 
 
+@logged("forward_messages")
 async def forward_messages(source: Conversation, messages: list, target: Conversation) -> None:
     client = await _authorized_client()
     await client.forward_messages(
@@ -150,6 +166,7 @@ async def forward_messages(source: Conversation, messages: list, target: Convers
     )
 
 
+@logged("pin_message")
 async def pin_message(conv: Conversation, message: Message, *, pinned: bool, notify: bool) -> None:
     client = await tg_client.connected_client()
     peer, msg_id = ids.peer_id_of(conv), ids.tg_message_id_of(message)
@@ -159,6 +176,7 @@ async def pin_message(conv: Conversation, message: Message, *, pinned: bool, not
         await client.unpin_message(peer, msg_id)
 
 
+@logged("react")
 async def react(conv: Conversation, message: Message, emoji: Optional[str]) -> None:
     from telethon.tl.functions.messages import SendReactionRequest
     from telethon.tl.types import ReactionEmoji
@@ -168,6 +186,7 @@ async def react(conv: Conversation, message: Message, emoji: Optional[str]) -> N
     await client(SendReactionRequest(peer=ids.peer_id_of(conv), msg_id=ids.tg_message_id_of(message), reaction=reaction))
 
 
+@logged("acknowledge_read")
 async def acknowledge_read(conv: Conversation) -> None:
     """Best-effort: without it the periodic dialog sync restores Telegram's
     unread count and the badge resurrects within ~2 min."""

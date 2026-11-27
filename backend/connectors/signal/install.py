@@ -23,6 +23,7 @@ import os
 import platform
 import shutil
 import tarfile
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -143,11 +144,14 @@ def start() -> InstallState:
     """Start setting up (no-op while a setup is running)."""
     global _state, _task
     if _state.running:
+        log.debug("Signal support setup already running (%s)", _state.status)
         return _state
     try:
         total = download_size()
     except InstallError:
+        log.debug("No JRE for this CPU; the setup will report it", exc_info=True)
         total = 0  # _install reports the error
+    log.info("Signal support setup starting: %s (%d bytes, cpu %s)", RELEASE, total, platform.machine())
     _state = InstallState(status="downloading", total=total)
     _task = spawn(_install(_state), name="signal_cli_install", on_error=lambda e: _fail(_state, e))
     return _state
@@ -159,6 +163,7 @@ def cancel() -> InstallState:
     thread can't be interrupted), then the work directory is removed and the
     status becomes ``cancelled``. A no-op when nothing runs."""
     if _state.running:
+        log.info("Signal support setup cancel requested (at %s, %d/%d bytes)", _state.status, _state.downloaded, _state.total)
         _state.cancel_requested = True
     return _state
 
@@ -169,6 +174,7 @@ def _check_cancel(st: InstallState) -> None:
 
 
 def _fail(st: InstallState, exc: BaseException) -> None:
+    log.error("Signal support setup crashed", exc_info=exc)
     st.status = "error"
     st.error = str(exc) or type(exc).__name__
 
@@ -179,7 +185,11 @@ async def _download(client: httpx.AsyncClient, archive: Archive, dest: Path, st:
     """Stream ``archive`` to ``dest``, hashing as it goes (fail closed)."""
     digest = hashlib.sha256()
     received = 0
+    t0 = time.monotonic()
+    name = archive.url.rsplit("/", 1)[-1]
+    log.info("Signal setup: downloading %s (%d bytes)", name, archive.size)
     async with client.stream("GET", archive.url) as resp:
+        log.debug("Signal setup: %s -> HTTP %d", name, resp.status_code)
         resp.raise_for_status()
         with dest.open("wb") as f:
             async for chunk in resp.aiter_bytes(1 << 16):
@@ -190,7 +200,11 @@ async def _download(client: httpx.AsyncClient, archive: Archive, dest: Path, st:
                 digest.update(chunk)
                 f.write(chunk)
                 st.downloaded += len(chunk)
+    log.info("Signal setup: downloaded %s (%d bytes) in %.1fs", name, received, time.monotonic() - t0)
     if received != archive.size or digest.hexdigest() != archive.sha256:
+        log.warning(
+            "Signal setup: %s checksum/size mismatch (got %d bytes, expected %d)", name, received, archive.size,
+        )
         raise InstallError("A download didn't match its expected checksum; it may be corrupted or tampered with.")
 
 
@@ -227,13 +241,16 @@ async def _version_ok(home: Path) -> None:
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         env=env,
     )
+    log.debug("Signal setup: version check spawned (pid %s)", proc.pid)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), VERSION_CHECK_TIMEOUT)
     except asyncio.TimeoutError:
+        log.warning("Signal setup: version check timed out after %ds", VERSION_CHECK_TIMEOUT)
         proc.kill()
         await proc.wait()
         raise InstallError("signal-cli didn't start in time after setup.")
     text = out.decode(errors="replace")
+    log.info("Signal setup: version check exited %s", proc.returncode)
     if proc.returncode != 0 or SIGNAL_CLI_VERSION not in text:
         detail = (err.decode(errors="replace") or text).strip().splitlines()[-1:] or [f"exit code {proc.returncode}"]
         raise InstallError(f"signal-cli didn't run after setup ({detail[0]}).")
@@ -259,6 +276,7 @@ async def _install(st: InstallState) -> None:
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     status, error = "error", None
+    t0 = time.monotonic()
     try:
         jre = jre_archive()
         st.total = SIGNAL_CLI.size + jre.size
@@ -268,11 +286,13 @@ async def _install(st: InstallState) -> None:
             await _download(client, jre, work / "jre.tar.gz", st)
         _check_cancel(st)
         st.status = "unpacking"
+        log.info("Signal setup: unpacking")
         staged = work / RELEASE
         await loop.run_in_executor(None, _extract, work / "signal-cli.tar.gz", staged / "signal-cli")
         await loop.run_in_executor(None, _extract, work / "jre.tar.gz", staged / "jre")
         _check_cancel(st)
         st.status = "checking"
+        log.info("Signal setup: checking the install")
         await _version_ok(staged)
         _check_cancel(st)
         # Deleting a previous release (a JRE: thousands of files) is slow
@@ -281,17 +301,20 @@ async def _install(st: InstallState) -> None:
     except _Cancelled:
         status = "cancelled"
     except InstallError as e:
+        log.warning("Signal setup step failed at %s", st.status, exc_info=True)
         error = str(e)
     except httpx.HTTPError as e:
+        log.warning("Signal setup download failed at %s", st.status, exc_info=True)
         error = f"Download failed ({e.__class__.__name__}). Check your internet connection and try again."
     except OSError as e:
+        log.warning("Signal setup file error at %s", st.status, exc_info=True)
         error = f"Couldn't save Signal support ({e.strerror or e})."
     finally:
         await asyncio.to_thread(shutil.rmtree, work, ignore_errors=True)
     # (any other exception propagates; spawn's on_error marks the state failed)
     st.status, st.error = status, error
     if status == "done":
-        log.info("Signal support set up: %s", RELEASE)
+        log.info("Signal support set up: %s in %.1fs", RELEASE, time.monotonic() - t0)
     elif status == "cancelled":
         log.info("Signal support setup cancelled")
     else:

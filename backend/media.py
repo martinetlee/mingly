@@ -10,6 +10,7 @@ to DATA_DIR.
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -51,6 +52,7 @@ def file_is_complete(path: Path, media_type: Optional[str], expected_size: Optio
     try:
         size = path.stat().st_size
     except OSError:
+        logger.debug("Media file not readable: %s", path.name, exc_info=True)
         return False
     if size == 0:
         return False
@@ -62,6 +64,7 @@ def file_is_complete(path: Path, media_type: Optional[str], expected_size: Optio
                 f.seek(-2, os.SEEK_END)
                 return f.read(2) == b"\xff\xd9"
         except OSError:
+            logger.debug("JPEG end-marker check failed: %s", path.name, exc_info=True)
             return False
     return True
 
@@ -85,15 +88,22 @@ async def audit_media_files() -> int:
                 bad.append((att_id, path))
         return bad
 
+    started = time.monotonic()
     bad = await asyncio.to_thread(_scan)
+    logger.info(
+        "Media audit: %d stored file(s) checked, %d broken, in %.0fms",
+        len(rows), len(bad), (time.monotonic() - started) * 1000,
+    )
     if not bad:
         return 0
     async with AsyncSessionLocal() as db:
         for att_id, path in bad:
             try:
                 path.unlink()
+            except FileNotFoundError:
+                logger.debug("Media file for attachment %s already missing", att_id)
             except OSError:
-                pass
+                logger.warning("Could not delete broken media file for attachment %s", att_id, exc_info=True)
             await db.execute(update(MessageAttachment).where(MessageAttachment.id == att_id).values(local_path=None))
         await db.commit()
     logger.info("Cleared %d truncated/missing media files", len(bad))

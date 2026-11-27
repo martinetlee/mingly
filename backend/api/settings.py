@@ -533,3 +533,70 @@ async def reveal_mcp_key():
     return {"key": key}
 
 
+
+
+# ---------------------------------------------------------------------------
+# Developer Mode & diagnostics (backend/logs.py, backend/diagnostics.py)
+# ---------------------------------------------------------------------------
+
+class DeveloperModeRequest(BaseModel):
+    enabled: bool
+
+
+@router.get("/prefs/developer-mode")
+async def get_developer_mode():
+    """Developer Mode: verbose logs + the diagnostics heartbeat (on by default)."""
+    return {"enabled": _prefs.get_developer_mode()}
+
+
+@router.post("/prefs/developer-mode")
+async def set_developer_mode(req: DeveloperModeRequest):
+    """Switch Developer Mode at runtime. Errors are logged either way."""
+    from backend import diagnostics, logs
+
+    _prefs.set_developer_mode_pref(req.enabled)
+    logs.set_developer_mode(req.enabled)
+    diagnostics.set_heartbeat(req.enabled)
+    return {"enabled": req.enabled}
+
+
+@router.get("/diagnostics")
+async def get_diagnostics():
+    """Where the logs are and how big they are."""
+    from backend import logs
+
+    return {
+        "developer_mode": _prefs.get_developer_mode(),
+        "log_dir": str(logs.log_dir()),
+        "log_files": logs.log_files(),
+    }
+
+
+@router.post("/diagnostics/dump")
+async def dump_diagnostics():
+    """Snapshot for debugging a stall: every asyncio task with its await
+    chain plus each connector's heartbeat line. Also written to the log."""
+    from backend import diagnostics, logs
+
+    connectors = await diagnostics.heartbeat()
+    tasks = logs.log_task_dump("requested from Settings")
+    return {"tasks": tasks, "connectors": connectors}
+
+
+@router.post("/diagnostics/reveal-logs")
+async def reveal_logs():
+    """Show the current log file in Finder."""
+    import asyncio
+    import sys
+
+    from backend import logs
+
+    if sys.platform != "darwin":
+        raise HTTPException(status_code=409, detail="Revealing files is only supported on macOS")
+    target = logs.LOG_FILE if logs.LOG_FILE.exists() else logs.log_dir()
+    proc = await asyncio.create_subprocess_exec("open", "-R", str(target))
+    code = await proc.wait()
+    if code != 0:
+        logger.warning("open -R %s exited with %s", target, code)
+        raise HTTPException(status_code=500, detail="Could not open Finder")
+    return {"success": True}

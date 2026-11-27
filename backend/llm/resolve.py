@@ -10,6 +10,7 @@ Role resolution: an instance registered under the role's name (e.g.
 orchestrator; otherwise any registered instance.
 """
 
+import logging
 from typing import Optional, Tuple
 
 from backend.llm.base import (
@@ -22,6 +23,8 @@ from backend.llm.base import (
 )
 from backend.llm.config import load_registry_config
 from backend.llm.registry import get_registry
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "LLMError", "LLMUnavailable", "LLMModelMissing", "LLMTimeout",
@@ -37,9 +40,10 @@ def get_provider(role: str = "orchestrator") -> BaseLLMProvider:
             try:
                 return registry.get(name)
             except KeyError:
-                pass
+                logger.debug("LLM role %s: instance %s not registered, falling back", role, name)
     provider = registry.get_any()
     if provider is None:
+        logger.debug("LLM role %s: no instance registered", role)
         raise LLMUnavailable("No LLM is configured. Set up an AI model in Settings.")
     return provider
 
@@ -54,6 +58,8 @@ def get_provider_for_model(model: Optional[str], role: str) -> Tuple[BaseLLMProv
         if pinned is not None:
             return pinned, None
         provider = get_provider(role)
+        logger.info("Pinned LLM model %s not registered; role %s uses instance %s", model, role,
+                    provider.instance_name)
         return provider, f"Model '{model}' not available, using '{provider.instance_name}'"
     return get_provider(role), None
 
@@ -86,6 +92,7 @@ def llm_configured(role: str = "orchestrator") -> bool:
         get_provider(role)
         return True
     except LLMUnavailable:
+        logger.debug("LLM role %s not configured", role)
         return False
 
 

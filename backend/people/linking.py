@@ -22,6 +22,7 @@ automatic path (inside ``upsert_identity``) broadcasts once its caller commits.
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 from typing import Iterable, Optional
 
@@ -77,6 +78,7 @@ async def on_contact_points_added(db: AsyncSession, identity: Identity) -> None:
         return
     person = await _fresh_person(db, identity.person_id)
     if person is None:
+        logger.warning("Identity %s has no stored person %s; linking skipped", identity.id, identity.person_id)
         return
     matches = await _contact_point_matches(db, person, points)
     survivor = person.id
@@ -89,7 +91,16 @@ async def on_contact_points_added(db: AsyncSession, identity: Identity) -> None:
             logger.info("Linked person %s into %s (same %s)", from_id, into_id, kind)
             survivor = into_id
             _notify_after_commit(db, (into_id, from_id))
+        else:
+            logger.info(
+                "Not linking person %s with %s (same %s): the pair was dismissed", person.id, other_id, kind,
+            )
     else:
+        if matches:
+            logger.info(
+                "Identity %s (person %s) shares a contact point with %d people: suggesting %s",
+                identity.id, person.id, len(matches), sorted(matches),
+            )
         for other_id, kind in matches.items():
             await crud.add_merge_suggestion(db, person.id, other_id, _point_reason(kind), SCORES[_point_reason(kind)])
     if await suggest_for_person(db, survivor):
@@ -100,6 +111,7 @@ async def on_username_changed(db: AsyncSession, identity: Identity) -> None:
     """A new / changed username: suggest people with a matching email."""
     person = await _fresh_person(db, identity.person_id)
     if person is None:
+        logger.warning("Identity %s has no stored person %s; suggestions skipped", identity.id, identity.person_id)
         return
     found = {pid: USERNAME_MATCHES_EMAIL for pid in await _username_email_matches(db, [identity])}
     if await _record_suggestions(db, person, found):
@@ -143,6 +155,7 @@ def _notify_after_commit(db: AsyncSession, person_ids: Iterable[int]) -> None:
         try:
             loop = asyncio.get_event_loop()
         except RuntimeError:
+            logger.debug("No event loop after commit: person_changed for %s not broadcast", ids, exc_info=True)
             return
         for pid in ids:
             task = loop.create_task(ws_manager.broadcast({"type": "person_changed", "person_id": pid}))
@@ -257,6 +270,8 @@ async def _record_suggestions(db: AsyncSession, person: Person, found: dict) -> 
         if other is None or bool(other.is_self) != bool(person.is_self):
             continue
         created += await crud.add_merge_suggestion(db, person.id, pid, reason, SCORES[reason])
+    if created:
+        logger.info("Recorded %d merge suggestion(s) for person %s", created, person.id)
     return created
 
 
@@ -283,6 +298,7 @@ async def suggest_for_person(db: AsyncSession, person_id: int) -> int:
 
 async def refresh_all_suggestions(db: AsyncSession) -> int:
     """Recompute suggestions across everyone. Returns how many were created."""
+    started = time.monotonic()
     found: dict[tuple, str] = {}
     for pair in _same_name_pairs(await _group_senders(db)):
         found[pair] = SAME_NAME_SHARED_GROUP
@@ -324,6 +340,10 @@ async def refresh_all_suggestions(db: AsyncSession) -> int:
         if pa is None or pb is None or bool(pa.is_self) != bool(pb.is_self):
             continue
         created += await crud.add_merge_suggestion(db, a, b, reason, SCORES[reason])
+    logger.info(
+        "Merge suggestions refreshed: %d candidate pair(s), %d new, in %.0fms",
+        len(found), created, (time.monotonic() - started) * 1000,
+    )
     return created
 
 
@@ -469,6 +489,12 @@ async def merge(db: AsyncSession, into_id: int, from_id: int, *, automatic: bool
     await db.flush()
     await _refresh_status(db, into)
     await db.flush()
+    logger.info(
+        "Merged person %s into %s (automatic=%s, merge %s): %d identit(ies), %d position(s) moved, "
+        "%d dropped, %d note(s)",
+        from_id, into_id, automatic, record.id, len(snapshot["identity_ids"]), len(moved_positions), len(dropped),
+        len(snapshot["note_ids"]),
+    )
     return record
 
 
@@ -555,6 +581,10 @@ async def undo(db: AsyncSession, merge_id: int) -> Person:
     await _refresh_status(db, into)
     await _refresh_status(db, person)
     await db.flush()
+    logger.info(
+        "Undid merge %s: person %s recreated as %s (%d identit(ies) moved back from %s)",
+        merge_id, record.from_person_id, person.id, len(snap["identity_ids"]), into_id,
+    )
     return person
 
 
@@ -590,4 +620,5 @@ async def detach(db: AsyncSession, identity_id: int, person_id: Optional[int] = 
     await _refresh_status(db, old)
     await _refresh_status(db, person)
     await db.flush()
+    logger.info("Detached identity %s from person %s into new person %s", ident.id, old.id, person.id)
     return person

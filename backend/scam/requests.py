@@ -68,6 +68,7 @@ def _context_limit() -> int:
     try:
         return max(0, int(mgr.get_config().context_messages))
     except Exception:
+        logger.warning("Invalid scam pipeline context_messages; using %d", _DEFAULT_CONTEXT, exc_info=True)
         return _DEFAULT_CONTEXT
 
 

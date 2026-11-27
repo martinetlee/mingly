@@ -298,6 +298,7 @@ def _unwrap_json(raw: str) -> str:
         try:
             obj = json.loads(s)
         except ValueError:
+            logger.debug("Briefing summary looked like JSON but did not parse; using it as text", exc_info=True)
             return raw
         if isinstance(obj, dict):
             val = obj.get("summary") or obj.get("text") or obj.get("content")
@@ -402,15 +403,23 @@ async def summarize(
                 if on_delta and chunks % 10 == 0:
                     on_delta("thinking", {"conversation_title": target.name, "tokens": chunks})
             if _time.monotonic() > deadline:
+                logger.warning("Briefing summary hit the %ds deadline conversation_id=%s person_id=%s chunks=%d",
+                               ENTRY_DEADLINE_S, target.conversation_id, target.person_id, chunks)
                 return SummaryResult("timeout", error="The AI model took too long for this chat.")
     except LLMError as exc:
+        logger.warning("Briefing summary failed conversation_id=%s person_id=%s kind=%s status=%s",
+                       target.conversation_id, target.person_id, error_kind(exc), exc.status_code, exc_info=True)
         return SummaryResult(error_kind(exc), error=error_message(exc))
     if on_delta and chunks:
         on_delta("thinking", {"conversation_title": target.name, "tokens": chunks})
 
     summary, sources = finalize_summary(content, refs)
     if not summary:
+        logger.warning("Briefing summary empty conversation_id=%s person_id=%s chunks=%d",
+                       target.conversation_id, target.person_id, chunks)
         return SummaryResult("llm_error", error="The AI model returned an empty summary.")
+    logger.debug("Briefing summary ok conversation_id=%s person_id=%s lines=%d refs=%d sources=%d chunks=%d",
+                 target.conversation_id, target.person_id, len(lines), len(refs), len(sources), chunks)
     return SummaryResult("ok", summary, sources)
 
 
@@ -482,7 +491,8 @@ async def presync(conversation_ids: list[int], since: datetime) -> None:
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # not connected, FloodWait, timeout...
-        logger.info("Briefing pre-sync skipped: %s", exc)
+        logger.info("Briefing pre-sync skipped (%d conversations): %s", len(conversation_ids),
+                    type(exc).__name__, exc_info=True)
 
 
 def _mark_last_run() -> None:
@@ -494,6 +504,7 @@ def _mark_last_run() -> None:
 async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOutcome:
     """Generate, stream (via ``job.emit``) and persist a briefing."""
     emit = job.emit
+    started = _time.monotonic()
     until = datetime.utcnow()
     since = until - timedelta(days=days)
     settings = BriefingSettings.load()
@@ -508,6 +519,7 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
         emit("start", {"total": 0, "days": days, "run_id": None})
         emit("done", {"run_id": None, "status": "empty", "entries": 0, "failed": 0})
         _mark_last_run()
+        logger.info("Briefing run skipped: no targets and no calendar (days=%d)", days)
         return BriefingOutcome("empty")
 
     # LLMUnavailable → error event via the job runner (today's meetings alone need no LLM)
@@ -521,6 +533,9 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
         run = await crud.create_briefing_run(db, days=days, status="running")
         run_id = run.id
     emit("start", {"total": len(targets), "days": days, "run_id": run_id})
+    logger.info("Briefing run started run_id=%s days=%d targets=%d meetings=%s provider=%s",
+                run_id, days, len(targets), meetings is not None,
+                getattr(provider, "instance_name", None) if provider is not None else None)
 
     ok = failed = persisted = 0
     abort: Optional[SummaryResult] = None
@@ -539,7 +554,11 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
             })
         for idx, target in enumerate(targets):
             emit("progress", {"current": idx + 1, "total": len(targets), "conversation_title": target.name})
+            t_target = _time.monotonic()
             result = await summarize_target(provider, target, since, until, settings, orgs, emit)
+            logger.debug("Briefing target %d/%d category=%s conversation_id=%s person_id=%s kind=%s ms=%d",
+                         idx + 1, len(targets), target.category, target.conversation_id, target.person_id,
+                         result.kind, (_time.monotonic() - t_target) * 1000)
             if result.persistable:
                 async with AsyncSessionLocal() as db:
                     entry = await crud.add_briefing_entry(
@@ -565,6 +584,7 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
                 abort = result
                 break
     except asyncio.CancelledError:
+        logger.info("Briefing run cancelled run_id=%s ok=%d failed=%d persisted=%d", run_id, ok, failed, persisted)
         await _close_run(run_id, persisted, "partial", "Cancelled")
         raise
 
@@ -572,6 +592,9 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
         reason = abort or SummaryResult("llm_error", error="Every summary failed.")
         kept = await _close_run(run_id, persisted if ok else 0, "partial", reason.error)
         emit("error", {"message": reason.error, "kind": reason.kind, "run_id": kept})
+        logger.warning("Briefing run failed run_id=%s kept=%s kind=%s ok=%d failed=%d aborted=%s ms=%d",
+                       run_id, kept, reason.kind, ok, failed, abort is not None,
+                       (_time.monotonic() - started) * 1000)
         return BriefingOutcome("failed", kept, ok, failed, reason.error, reason.kind)
 
     status = "partial" if failed else "done"
@@ -579,6 +602,8 @@ async def run_briefing(job, days: int, *, sync_first: bool = True) -> BriefingOu
         await crud.finish_briefing_run(db, run_id, status)
     _mark_last_run()
     emit("done", {"run_id": run_id, "status": status, "entries": persisted, "failed": failed})
+    logger.info("Briefing run finished run_id=%s status=%s entries=%d ok=%d failed=%d ms=%d",
+                run_id, status, persisted, ok, failed, (_time.monotonic() - started) * 1000)
     return BriefingOutcome(status, run_id, ok, failed)
 
 
@@ -589,6 +614,7 @@ async def _close_run(run_id: int, keep_entries: int, status: str, error: Optiona
             await crud.finish_briefing_run(db, run_id, status, error)
             return run_id
         await crud.delete_briefing_run(db, run_id)
+        logger.debug("Briefing run %s deleted: no summaries kept", run_id)
         return None
 
 
@@ -614,6 +640,7 @@ async def replace_briefing_job(days: int):
         replaced = None
         if old is not None and old.task is not None:
             replaced = old.id
+            logger.info("Briefing job %s replaced by a new %d-day run", old.id, days)
             old.task.cancel()
             await asyncio.wait([old.task])
         job, _ = start_briefing_job(days, trigger="manual")
@@ -627,6 +654,8 @@ async def cleanup_stale_runs() -> None:
         ids = list((await db.execute(
             select(BriefingRun.id).where(BriefingRun.status == "running")
         )).scalars().all())
+    if ids:
+        logger.info("Closing %d briefing run(s) left running by a previous process", len(ids))
     for run_id in ids:
         await _close_run(run_id, 1, "partial", "Interrupted")
 
@@ -641,12 +670,15 @@ async def regenerate_entry(job, run_id: int, entry_id: int) -> Optional[dict]:
         entry = await crud.get_briefing_entry(db, entry_id, run_id=run_id)
         target = await target_for_entry(db, entry) if entry is not None else None
     if run is None or entry is None:
+        logger.info("Briefing regenerate skipped run_id=%s entry_id=%s: not found", run_id, entry_id)
         job.emit("error", {"message": "Briefing entry not found", "kind": "not_found"})
         return None
     if entry.category not in ("tracked", "briefing", "important_contact"):
+        logger.info("Briefing regenerate skipped entry_id=%s: unsupported category %s", entry_id, entry.category)
         job.emit("error", {"message": f"Unsupported category: {entry.category}", "kind": "invalid"})
         return None
     if target is None:
+        logger.info("Briefing regenerate skipped entry_id=%s: target gone", entry_id)
         job.emit("error", {"message": "This entry's conversation or person no longer exists", "kind": "not_found"})
         return None
 
@@ -664,7 +696,10 @@ async def regenerate_entry(job, run_id: int, entry_id: int) -> Optional[dict]:
     def on_delta(event: str, data: dict) -> None:
         job.emit(event, {**data, "entry_id": entry.id})
 
+    t0 = _time.monotonic()
     result = await summarize_target(provider, target, since, until, settings, None, on_delta)
+    logger.info("Briefing regenerate run_id=%s entry_id=%s kind=%s ms=%d", run_id, entry_id, result.kind,
+                (_time.monotonic() - t0) * 1000)
     if not result.persistable:
         job.emit("error", {"message": result.error, "kind": result.kind, "entry_id": entry.id})
         return None

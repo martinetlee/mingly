@@ -1,3 +1,4 @@
+import logging
 import asyncio
 import hashlib
 import io
@@ -23,6 +24,8 @@ from backend.llm.registry import get_registry
 from backend.tasks import spawn
 from backend.llm.ollama import OllamaProvider
 from backend.secrets import delete_secret, save_secret
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -448,8 +451,8 @@ async def ollama_status():
                 names = [m.get("name", "") for m in await provider.list_models()]
                 if not OllamaProvider._model_installed(orch.model, names):
                     missing_model = orch.model
-            except LLMError:
-                pass
+            except LLMError as exc:
+                logger.debug("Ollama model check failed: %s", type(exc).__name__)
     return {"running": running, "missing_model": missing_model}
 
 
@@ -482,7 +485,7 @@ async def restart_ollama():
         subprocess.run(["pkill", "-f", "ollama serve"], capture_output=True, timeout=5)
         await asyncio.sleep(1.5)
     except Exception:
-        pass
+        logger.warning("Stopping Ollama before restart failed", exc_info=True)
 
     # Start fresh
     binary = _find_ollama_binary()

@@ -6,7 +6,9 @@ through ``backend.ingest.fanout`` like every other channel's.
 """
 
 import asyncio
+import functools
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -35,6 +37,32 @@ from backend.telegram.media import enqueue_photo
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
+# Live-update liveness (read by TelegramConnector.diagnostics())
+# ---------------------------------------------------------------------------
+
+# time.monotonic() / UTC of the last update of any kind Telethon dispatched
+# (stamped by the catch-all Raw handler); None until the first one.
+last_update_received_monotonic: Optional[float] = None
+last_update_received_at: Optional[datetime] = None
+updates_received = 0
+handler_failures = 0
+
+
+def _note_update() -> None:
+    global last_update_received_monotonic, last_update_received_at, updates_received
+    last_update_received_monotonic = time.monotonic()
+    last_update_received_at = datetime.utcnow()
+    updates_received += 1
+
+
+def last_update_age_seconds() -> Optional[float]:
+    """Seconds since the last live update reached a handler (None: never)."""
+    if last_update_received_monotonic is None:
+        return None
+    return time.monotonic() - last_update_received_monotonic
+
+
+# ---------------------------------------------------------------------------
 # Dialogs
 # ---------------------------------------------------------------------------
 
@@ -58,7 +86,10 @@ async def sync_dialogs(limit: Optional[int] = None, include_archived: bool = Fal
 
     client = await tg_client.connected_client(require=False)
     if not client:
+        logger.debug("sync_dialogs(limit=%s, archived=%s): no connected client", limit, include_archived)
         return []
+    t0 = time.monotonic()
+    logger.debug("sync_dialogs(limit=%s, archived=%s) started", limit, include_archived)
 
     # Telethon 1.45: folder=None asks Telegram without folder_id, documented
     # as "all dialogs (including those from folders)"; folder=1 is the
@@ -68,13 +99,17 @@ async def sync_dialogs(limit: Optional[int] = None, include_archived: bool = Fal
     dialogs = []
     seen: dict[int, int] = {}
     for folder in folders:
+        tf = time.monotonic()
+        in_folder = 0
         async for dialog in client.iter_dialogs(limit=limit, folder=folder):
+            in_folder += 1
             if dialog.id in seen:
                 if folder == 1:
                     dialogs[seen[dialog.id]] = dialog  # carries folder_id for sure
                 continue
             seen[dialog.id] = len(dialogs)
             dialogs.append(dialog)
+        logger.debug("sync_dialogs: folder=%s returned %d dialogs in %.2fs", folder, in_folder, time.monotonic() - tf)
 
     new_convs: list[tuple[int, str, int]] = []
     mention_convs: list[tuple[int, int]] = []
@@ -130,6 +165,7 @@ async def sync_dialogs(limit: Optional[int] = None, include_archived: bool = Fal
                     "is_outgoing": False,
                 })
 
+    t_db = time.monotonic()
     # Deep-sync conversations with unread mentions so the mention messages are stored
     changed = []
     for cid, count in mention_convs:
@@ -140,6 +176,7 @@ async def sync_dialogs(limit: Optional[int] = None, include_archived: bool = Fal
         if res.changed:
             changed.append(cid)
     await broadcast_conversations_synced(changed)
+    t_mentions = time.monotonic()
 
     for entity, conv_id, peer_identity_id in avatar_targets:
         if isinstance(entity, User) and peer_identity_id is not None:
@@ -147,6 +184,12 @@ async def sync_dialogs(limit: Optional[int] = None, include_archived: bool = Fal
         else:
             await download_avatar(client, entity, conversation_id=conv_id)
 
+    logger.info(
+        "sync_dialogs(limit=%s, archived=%s): %d dialogs, %d new, %d with unread mentions (%d changed), "
+        "%d avatars checked in %.2fs (mentions %.2fs, avatars %.2fs)",
+        limit, include_archived, len(dialogs), len(new_convs), len(mention_convs), len(changed),
+        len(avatar_targets), time.monotonic() - t0, t_mentions - t_db, time.monotonic() - t_mentions,
+    )
     return [cid for cid, _, _ in new_convs]
 
 
@@ -167,6 +210,7 @@ async def resolve_numeric_names() -> int:
             try:
                 entity = await client.get_entity(peer)
             except Exception:
+                logger.debug("resolve_numeric_names: conversation %s unresolvable", conv.id, exc_info=True)
                 continue  # deleted account etc.
             name = display_name(entity, peer)
             if name != conv.title:
@@ -184,13 +228,17 @@ async def sync_global_mentions(days: int = 7) -> int:
     store them. Returns the number of mention messages saved."""
     client = await tg_client.connected_client(require=False)
     if not client:
+        logger.debug("sync_global_mentions: no connected client")
         return 0
+    t0 = time.monotonic()
     try:
         me = await client.get_me()
     except Exception:
+        logger.warning("sync_global_mentions: get_me failed", exc_info=True)
         return 0
     username = me.username if me else None
     if not username:
+        logger.info("sync_global_mentions: account has no username; skipping")
         return 0
 
     from telethon.tl.functions.messages import SearchGlobalRequest
@@ -208,7 +256,7 @@ async def sync_global_mentions(days: int = 7) -> int:
             limit=100,
         ))
     except Exception as e:
-        logger.warning("Global mention search failed: %s", e)
+        logger.warning("Global mention search failed: %s", type(e).__name__, exc_info=True)
         return 0
 
     entities = {}
@@ -239,7 +287,10 @@ async def sync_global_mentions(days: int = 7) -> int:
                 rows = await rows_for(db, conv.id, msgs, forum=is_forum(entity))
                 await crud.save_messages(db, rows)
                 stored += len(rows)
-    logger.info("Global mention search: stored %d messages for @%s", stored, username)
+    logger.info(
+        "Global mention search (%d days): %d results, stored %d messages in %d conversations in %.2fs",
+        days, len(getattr(result, "messages", [])), stored, len(by_peer), time.monotonic() - t0,
+    )
     return stored
 
 
@@ -253,7 +304,9 @@ async def bulk_sync(n_conversations: int = 50, messages_per_conversation: int = 
     ones that changed. Returns the number synced successfully."""
     client = await tg_client.connected_client(require=False)
     if not client:
+        logger.debug("bulk_sync: no connected client")
         return 0
+    t0 = time.monotonic()
 
     peers: list[int] = []
     try:
@@ -282,8 +335,13 @@ async def bulk_sync(n_conversations: int = 50, messages_per_conversation: int = 
             )
         )).scalars().all())
 
+    logger.info(
+        "bulk_sync started: %d candidates (%d from dialogs, %d skipped hidden/deactivated)",
+        len(candidates), len(peers), len(skip),
+    )
     synced = 0
     changed: list[int] = []
+    not_completed = 0
     for cid in candidates:
         if cid in skip:
             continue
@@ -296,7 +354,13 @@ async def bulk_sync(n_conversations: int = 50, messages_per_conversation: int = 
             synced += 1
             if res.changed:
                 changed.append(cid)
+        else:
+            not_completed += 1
 
+    logger.info(
+        "bulk_sync finished: %d synced, %d changed, %d not completed in %.2fs",
+        synced, len(changed), not_completed, time.monotonic() - t0,
+    )
     await broadcast_conversations_synced(changed)
     await ws_manager.broadcast({"type": "bulk_sync_complete", "synced": synced})
     return synced
@@ -315,6 +379,8 @@ async def _run_tag_sync(tag_name: str, conversation_ids: list[int], messages_per
     global _tag_sync_task
     synced = 0
     changed: list[int] = []
+    t0 = time.monotonic()
+    logger.info("tag sync '%s' started: %d conversations", tag_name, len(conversation_ids))
     try:
         async with AsyncSessionLocal() as db:
             peers = await ids.peer_ids_for(db, conversation_ids)
@@ -327,12 +393,14 @@ async def _run_tag_sync(tag_name: str, conversation_ids: list[int], messages_per
             try:
                 entity = await client.get_entity(peer) if client else None
             except Exception:
+                logger.debug("tag sync: entity for conversation %s unresolvable", cid, exc_info=True)
                 entity = None  # resolution failure is reported by the sync below
             if entity is not None and is_deactivated(entity):
                 async with AsyncSessionLocal() as db:
                     await db.execute(update(Conversation).where(Conversation.id == cid).values(is_deactivated=True))
                     await db.commit()
                 _tag_sync_state["skipped"] = _tag_sync_state.get("skipped", 0) + 1
+                logger.info("tag sync: conversation %s is deactivated; skipped", cid)
                 continue
 
             for _attempt in range(4):
@@ -352,7 +420,18 @@ async def _run_tag_sync(tag_name: str, conversation_ids: list[int], messages_per
             else:
                 logger.warning("tag sync '%s': conversation %s %s: %s", tag_name, cid, res.status, res.error)
                 _tag_sync_state["failed"] = _tag_sync_state.get("failed", 0) + 1
+    except asyncio.CancelledError:
+        logger.info("tag sync '%s' cancelled after %d synced", tag_name, synced)
+        raise
+    except Exception:
+        logger.exception("tag sync '%s' failed after %d synced", tag_name, synced)
+        raise
     finally:
+        logger.info(
+            "tag sync '%s' finished: %d synced, %d changed, %d failed, %d skipped in %.2fs",
+            tag_name, synced, len(changed), _tag_sync_state.get("failed", 0), _tag_sync_state.get("skipped", 0),
+            time.monotonic() - t0,
+        )
         _tag_sync_state["finished"] = True
         _tag_sync_state.pop("waiting_until", None)
         _tag_sync_task = None
@@ -366,6 +445,7 @@ def start_tag_sync(tag_name: str, conversation_ids: list[int], messages_per_conv
     global _tag_sync_task, _tag_sync_state
 
     if _tag_sync_task is not None and not _tag_sync_task.done():
+        logger.info("tag sync '%s' requested while one is running; not started", tag_name)
         return {**_tag_sync_state, "already_running": True}
     _tag_sync_state = {
         "tag_name": tag_name, "total": len(conversation_ids), "done": 0, "failed": 0, "finished": False,
@@ -376,6 +456,7 @@ def start_tag_sync(tag_name: str, conversation_ids: list[int], messages_per_conv
 
 def cancel_tag_sync() -> None:
     if _tag_sync_task is not None and not _tag_sync_task.done():
+        logger.info("Cancelling running tag sync")
         _tag_sync_task.cancel()
 
 
@@ -399,7 +480,7 @@ async def _conversation_for_event(db, event, msg) -> Conversation:
         db, event.chat_id, entity,
         last_message_at=msg.date.replace(tzinfo=None) if msg.date else None,
     )
-    logger.info("Auto-created conversation %s (%s) from incoming message", conv.title, conv.id)
+    logger.info("Auto-created conversation %s (kind=%s) from incoming message", conv.id, conv.kind)
     return conv
 
 
@@ -407,8 +488,10 @@ async def _sync_after_service_message(peer_id: int) -> None:
     async with AsyncSessionLocal() as db:
         conv = await ids.conversation_for(db, peer_id)
     if conv is None:
+        logger.debug("service message sync: peer %s has no conversation yet", peer_id)
         return  # unknown chat: dialog sync will pick it up
     res = await coordinator.sync_conversation(conv.id, 20, max_wait=60)
+    logger.debug("service message sync: conversation %s -> %s", conv.id, res.status)
     if res.changed:
         await broadcast_conversations_synced([conv.id])
 
@@ -447,6 +530,7 @@ def register_event_handlers(client) -> list:
             if saved is None:
                 logger.error("Failed to persist incoming message %s in conversation %s", msg.id, conv.id)
                 return
+            logger.debug("new message stored: conversation %s, msg %s -> message_id %s", conv.id, msg.id, saved.id)
             photo_attachment = next(
                 (a.id for a in saved.attachments if a.kind == "photo" and not a.local_path), None
             )
@@ -468,6 +552,7 @@ def register_event_handlers(client) -> list:
         async with AsyncSessionLocal() as db:
             conv = await ids.conversation_for(db, event.chat_id)
             if conv is None:
+                logger.debug("edit for unknown chat %s msg %s ignored", event.chat_id, msg.id)
                 return
             old = await crud.get_message_by_external(db, conv.id, ids.message_key(msg.id))
             old_text = old.text if old is not None else None
@@ -578,6 +663,7 @@ def register_event_handlers(client) -> list:
             try:
                 name = sender_name(await client.get_entity(event.user_id)) or ident.display_name
             except Exception:
+                logger.debug("typing: entity for identity %s unresolvable", ident.id, exc_info=True)
                 name = ident.display_name
             await ws_manager.broadcast({
                 "type": "user_typing",
@@ -590,19 +676,82 @@ def register_event_handlers(client) -> list:
             if status_info:
                 await ws_manager.broadcast({"type": "user_status", "identity_id": ident.id, **status_info})
 
+    async def on_any_update(update_obj):
+        """Liveness only: stamps every update Telethon dispatches, handled or
+        not. No awaits and no DB work (async only because Telethon awaits
+        every callback), so it costs nothing per update."""
+        _note_update()
+        logger.debug("update received: %s", type(update_obj).__name__)
+
     handlers = [
-        (on_new_message, events.NewMessage()),
-        (on_message_edited, events.MessageEdited()),
-        (on_raw_update, events.Raw(types=[
+        (on_any_update, events.Raw()),
+        (_logged("new_message", on_new_message), events.NewMessage()),
+        (_logged("message_edited", on_message_edited), events.MessageEdited()),
+        (_logged("raw", on_raw_update), events.Raw(types=[
             UpdateMessageReactions, UpdatePinnedMessages, UpdatePinnedChannelMessages,
             UpdateNewMessage, UpdateNewChannelMessage,
         ])),
-        (on_message_deleted, events.MessageDeleted()),
-        (on_user_update, events.UserUpdate()),
+        (_logged("message_deleted", on_message_deleted), events.MessageDeleted()),
+        (_logged("user_update", on_user_update), events.UserUpdate()),
     ]
     for callback, builder in handlers:
         client.add_event_handler(callback, builder)
+    logger.info("Registered %d Telegram event handlers", len(handlers))
     return handlers
+
+
+def _describe_event(kind: str, event) -> str:
+    """Ids only: event kind, chat / Telegram message ids, raw update type."""
+    if kind == "raw":
+        parts = [type(event).__name__]
+        msg = getattr(event, "message", None)
+        if msg is not None and getattr(msg, "id", None) is not None:
+            parts.append(f"msg={msg.id}")
+        if getattr(event, "msg_id", None) is not None:
+            parts.append(f"msg={event.msg_id}")
+        return " ".join(parts)
+    parts = [f"chat={getattr(event, 'chat_id', None)}"]
+    msg = getattr(event, "message", None)
+    if msg is not None and getattr(msg, "id", None) is not None:
+        parts.append(f"msg={msg.id}")
+    deleted = getattr(event, "deleted_ids", None)
+    if deleted:
+        parts.append(f"deleted={len(deleted)}")
+    if kind == "user_update":
+        parts.append(f"user={getattr(event, 'user_id', None)} typing={bool(getattr(event, 'typing', False))}")
+    return " ".join(parts)
+
+
+def _logged(kind: str, handler):
+    """Wrap a live-update handler: a DEBUG line per update (ids only) with
+    its duration, and failures logged here with the event kind. Telethon
+    would log and drop a failing handler's exception the same way."""
+
+    async def wrapper(event):
+        global handler_failures
+        t0 = time.monotonic()
+        try:
+            desc = _describe_event(kind, event)
+        except Exception:
+            desc = "?"
+        logger.debug("update %s received: %s", kind, desc)
+        try:
+            await handler(event)
+        except events.StopPropagation:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            handler_failures += 1
+            logger.exception("Telegram %s handler failed (%s) after %.2fs", kind, desc, time.monotonic() - t0)
+            return
+        elapsed = time.monotonic() - t0
+        if elapsed >= 5:
+            logger.warning("Telegram %s handler took %.1fs (%s)", kind, elapsed, desc)
+        else:
+            logger.debug("update %s handled in %.3fs", kind, elapsed)
+
+    return functools.wraps(handler)(wrapper)
 
 
 def _extract_user_status(event) -> Optional[dict]:

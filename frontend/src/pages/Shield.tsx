@@ -8,6 +8,7 @@ import { useLatestQuery } from '../hooks/useLatestQuery'
 import { useAsyncAction } from '../hooks/useAsyncAction'
 import { useCoalescedRefetch } from '../hooks/useCoalescedRefetch'
 import { useWsEvent } from '../hooks/useWebSocket'
+import { useDeveloperMode } from '../hooks/useDeveloperMode'
 import { toast } from '../lib/toast'
 import { useShieldInvalidation } from './shield/invalidate'
 import { useScannedList } from './shield/useScannedList'
@@ -74,19 +75,9 @@ const devInput = 'rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 
 
 export default function Shield() {
   const [tab, setTab] = useState<Tab>('flagged')
-  const [devMode, setDevMode] = useState(() => {
-    try { return localStorage.getItem('developer_mode') === 'true' } catch { return false }
-  })
+  const devMode = useDeveloperMode()
   const [panel, setPanel] = useState<'settings' | 'feedback' | null>(null)
 
-  // Developer mode is toggled from Settings
-  useEffect(() => {
-    const handler = () => {
-      try { setDevMode(localStorage.getItem('developer_mode') === 'true') } catch { /* storage unavailable */ }
-    }
-    window.addEventListener('developer_mode_changed', handler)
-    return () => window.removeEventListener('developer_mode_changed', handler)
-  }, [])
   useEffect(() => {
     if (!devMode && (tab === 'pipeline' || tab === 'unmarked')) setTab('flagged')
   }, [devMode, tab])

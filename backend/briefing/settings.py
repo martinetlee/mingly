@@ -1,9 +1,12 @@
 """Briefing preferences: schedule time, token budget and prompt overrides."""
 
+import logging
 import re
 from typing import Optional, Tuple
 
 from backend import prefs
+
+logger = logging.getLogger(__name__)
 
 _HHMM = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
 DEFAULT_BRIEFING_TIME = "09:00"
@@ -28,6 +31,7 @@ def get_briefing_max_tokens() -> int:
     try:
         return max(256, min(32000, int(val)))
     except (TypeError, ValueError):
+        logger.warning("Invalid briefing_max_tokens %r; using 4000", val)
         return 4000
 
 

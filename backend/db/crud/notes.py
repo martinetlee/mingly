@@ -2,6 +2,7 @@
 user or an MCP agent. Citations point at stored messages as
 ``[{conversation_id, message_id}]`` (internal ids)."""
 
+import logging
 import json
 from datetime import datetime
 from typing import Iterable, Optional
@@ -10,6 +11,8 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.models import Message, PersonNote
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "NOTE_KINDS",
@@ -185,4 +188,5 @@ def note_citations(note: PersonNote) -> list:
     try:
         return json.loads(note.citations_json) if note.citations_json else []
     except ValueError:
+        logger.warning("Person note %s has unreadable citations_json", note.id, exc_info=True)
         return []

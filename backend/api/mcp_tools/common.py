@@ -24,6 +24,7 @@ never shift when rows are added or removed between calls. Pass the returned
 import base64
 import binascii
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,6 +40,8 @@ from backend.serializers import channel_of, message_out
 from backend.telegram import archive
 from backend.telegram.archive import ARCHIVED_CHANNELS
 from backend.telegram.connector import connector as telegram_connector
+
+logger = logging.getLogger(__name__)
 
 
 MAX_LIMIT = 100
@@ -58,6 +61,7 @@ def clamp(value: Any, default: int, maximum: int = MAX_LIMIT) -> int:
     try:
         n = int(value)
     except (TypeError, ValueError):
+        logger.debug("MCP limit is not an integer; using default %d", default)
         return default
     return max(1, min(n, maximum))
 
@@ -318,6 +322,7 @@ async def message_context(db: AsyncSession, rows: list) -> MessageContext:
             try:
                 meta = json.loads(m.meta_json)
             except ValueError:
+                logger.debug("Message %s has unparseable meta_json", m.id, exc_info=True)
                 continue
             if isinstance(meta, dict):
                 peers.update(_telegram_peers(meta))

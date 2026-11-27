@@ -12,6 +12,7 @@ message as RFC 822 for ``messages.send``.
 from __future__ import annotations
 
 import base64
+import logging
 import mimetypes
 import re
 from dataclasses import dataclass, field
@@ -22,6 +23,8 @@ from typing import Iterable, Optional
 
 import html2text
 import nh3
+
+logger = logging.getLogger(__name__)
 
 # -- small helpers --------------------------------------------------------------
 
@@ -54,10 +57,11 @@ def decode_body(data: bytes, charset: Optional[str]) -> str:
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:
-            pass
+            pass  # not UTF-8 after all: the declared charset below
     try:
         return data.decode(cs, errors="replace")
     except LookupError:
+        logger.debug("Unknown declared charset %r; decoding as UTF-8", cs[:40])
         return data.decode("utf-8", errors="replace")
 
 

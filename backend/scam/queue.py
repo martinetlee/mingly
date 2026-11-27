@@ -50,6 +50,7 @@ def worker_count() -> int:
     try:
         n = int(get_pref("scam_scan_workers", 1))
     except (TypeError, ValueError):
+        logger.warning("Invalid scam_scan_workers pref; using 1 worker")
         n = 1
     return max(1, min(4, n))
 
@@ -208,6 +209,7 @@ class _ScanQueue:
             prio, _, key, source = await queue.get()
             try:
                 if self._pending.get(key) != (prio, source):
+                    logger.debug("Scam scan %s superseded by a higher-priority entry", key)
                     continue  # superseded by a higher-priority entry
                 del self._pending[key]
                 self._running.add(key)
@@ -235,6 +237,8 @@ class _ScanQueue:
         # Nothing to judge: release the claim and still end the check with a
         # terminal event so no UI spinner waits forever.
         error = "Scam detection is not initialized" if svc is None else "Message has no text to analyze"
+        logger.info("Scam scan skipped conversation_id=%s message_id=%s source=%s: %s",
+                    conversation_id, message_id, source, "service not initialized" if svc is None else "no text")
         async with AsyncSessionLocal() as db:
             await db.execute(
                 update(Message)

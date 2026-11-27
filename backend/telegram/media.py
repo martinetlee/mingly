@@ -10,6 +10,7 @@ then served forever.
 import asyncio
 import logging
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -79,6 +80,7 @@ def _extension(media_type: str, tg_msg, media_filename: Optional[str]) -> str:
         from telethon import utils
         return utils.get_extension(tg_msg.media) or ""
     except Exception:
+        logger.debug("No file extension derivable for media type %s", media_type, exc_info=True)
         return ""
 
 
@@ -104,13 +106,16 @@ async def _attachment_context(attachment_id: int):
 
 
 async def _download(attachment_id: int, tg_msg) -> str:
+    t0 = time.monotonic()
     att, msg, conv = await _attachment_context(attachment_id)
     client = await tg_client.connected_client(require=False)
     if client is None:
+        logger.debug("Media download for attachment %s: Telegram client not connected", attachment_id)
         raise MediaUnavailable("Telegram client not connected")
     if tg_msg is None:
         tg_msg = await client.get_messages(ids.peer_id_of(conv), ids=ids.tg_message_id_of(msg))
     if not tg_msg or not getattr(tg_msg, "media", None):
+        logger.info("Media for attachment %s (message_id %s) not found on Telegram", attachment_id, msg.id)
         raise MediaNotFound("Media not found on Telegram")
     media_type = att.kind or _media_type(tg_msg)
     ext = _extension(media_type or "", tg_msg, att.filename)
@@ -132,13 +137,19 @@ async def _download(attachment_id: int, tg_msg) -> str:
             if not file_is_complete(Path(out), media_type, expected):
                 raise MediaIncomplete(f"Download of {rel} is incomplete")
             os.replace(out, final)
+        except Exception as e:
+            logger.info("Media download for attachment %s (kind=%s) failed after %.2fs: %s",
+                        attachment_id, media_type, time.monotonic() - t0, type(e).__name__)
+            raise
         finally:
             for leftover in {str(tmp), str(out) if out else None} - {None}:
                 if leftover != str(final) and os.path.exists(leftover):
                     try:
                         os.unlink(leftover)
                     except OSError:
-                        pass
+                        logger.debug("Removing partial download %s failed", leftover, exc_info=True)
+        logger.debug("Media downloaded: attachment %s (kind=%s, expected=%s bytes) in %.2fs",
+                     attachment_id, media_type, expected, time.monotonic() - t0)
     async with AsyncSessionLocal() as db:
         await crud.set_attachment_local_path(db, att.id, rel)
     return rel
@@ -193,7 +204,8 @@ async def _worker(queue: asyncio.Queue) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.debug("Background photo download failed for attachment %s: %s", attachment_id, e)
+            logger.debug("Background photo download failed for attachment %s (conversation %s): %s",
+                         attachment_id, conversation_id, type(e).__name__, exc_info=True)
         finally:
             queue.task_done()
 
@@ -208,11 +220,15 @@ def enqueue_photo(conversation_id: int, attachment_id: int, tg_msg) -> bool:
         _ensure_queue().put_nowait((conversation_id, attachment_id, tg_msg))
         return True
     except asyncio.QueueFull:
+        logger.debug("Photo queue full (%d); dropped attachment %s", _QUEUE_SIZE, attachment_id)
         return False
 
 
 def stop_media_workers() -> None:
     global _queue, _queue_loop, _worker_tasks
+    if _worker_tasks:
+        logger.info("Stopping %d media workers (%d photos queued)", len(_worker_tasks),
+                    _queue.qsize() if _queue is not None else 0)
     for t in _worker_tasks:
         t.cancel()
     _worker_tasks = []
@@ -238,7 +254,7 @@ async def _download_avatar(client, entity, final: Path) -> bool:
             try:
                 tmp.unlink()
             except OSError:
-                pass
+                logger.debug("Removing partial avatar %s failed", tmp.name, exc_info=True)
     return final.exists()
 
 

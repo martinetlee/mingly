@@ -5,12 +5,15 @@ Shared by the queue, the service, the DAG engine and the tools; the concrete
 clients live in ``backend.scam.client``.
 """
 
+import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Optional, Union
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -184,7 +187,7 @@ def extract_domains(text: str) -> set[str]:
             if parsed.hostname:
                 domains.add(parsed.hostname.lower())
         except Exception:
-            pass
+            logger.debug("Skipped an unparseable URL candidate", exc_info=True)
     return domains
 
 

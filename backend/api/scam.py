@@ -207,7 +207,7 @@ def _cleanup_exports() -> None:
             if f.is_file() and f.stat().st_mtime < cutoff:
                 f.unlink()
         except OSError:
-            pass
+            logger.warning("Could not remove old upload file %s", f.name, exc_info=True)
 
 
 @router.get("/scanned-messages/export")
@@ -293,7 +293,11 @@ def _get_pipeline_tools() -> list:
     try:
         raw = json.loads((DATA_DIR / "scam_pipeline.json").read_text(encoding="utf-8"))
         return raw.get("tools", [])
+    except FileNotFoundError:
+        logger.debug("No custom scam pipeline file")
+        return []
     except Exception:
+        logger.warning("Custom scam pipeline file unreadable", exc_info=True)
         return []
 
 

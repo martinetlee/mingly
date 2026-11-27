@@ -23,6 +23,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -97,6 +98,7 @@ def state() -> ImportState:
 
 def cancel() -> ImportState:
     if _state.running:
+        logger.info("Signal Desktop import cancel requested")
         _state.cancel_requested = True
     return _state
 
@@ -105,7 +107,9 @@ def start(connector: SignalConnector, root: Optional[Path] = None) -> ImportStat
     """Start the import (or return the one running)."""
     global _state
     if _state.running and get_running(JOB_KEY) is not None:
+        logger.debug("Signal Desktop import already running")
         return _state
+    logger.info("Signal Desktop import starting for %s", connector.account_key)
     _state = ImportState(status="running", stage="Unlocking Signal Desktop's data…")
     st = _state
     run_single(JOB_KEY, lambda: _run(connector, st, root))
@@ -114,12 +118,23 @@ def start(connector: SignalConnector, root: Optional[Path] = None) -> ImportStat
 
 async def _run(connector: SignalConnector, st: ImportState, root: Optional[Path]) -> None:
     workdir = Path(tempfile.mkdtemp(prefix="signal-desktop-", dir=_tmp_root()))
+    t0 = time.monotonic()
     try:
         await _import(connector, st, root, workdir)
         st.status, st.stage = "done", "Done"
+        logger.info(
+            "Signal Desktop import done in %.1fs: %d/%d conversation(s), %d message(s) imported of %d read, "
+            "%d file(s), %d skipped", time.monotonic() - t0, st.conversations_done, st.conversations_total,
+            st.messages_imported, st.messages_done, st.files, st.files_skipped,
+        )
     except _Cancelled:
         st.status, st.stage = "cancelled", "Cancelled"
+        logger.info(
+            "Signal Desktop import cancelled after %.1fs (%d conversation(s), %d message(s) imported)",
+            time.monotonic() - t0, st.conversations_done, st.messages_imported,
+        )
     except DesktopImportError as e:
+        logger.warning("Signal Desktop import failed after %.1fs at stage %r", time.monotonic() - t0, st.stage)
         st.status, st.error = "error", str(e)
     except Exception as e:  # noqa: BLE001 - reported to the user, logged for us
         logger.exception("Signal Desktop import failed")
@@ -149,8 +164,12 @@ async def _import(connector: SignalConnector, st: ImportState, root: Optional[Pa
     key = await asyncio.to_thread(desktop.database_key, install)
     _check(st)
     st.stage = "Reading Signal Desktop's messages…"
+    t0 = time.monotonic()
     plain = await asyncio.to_thread(desktop.snapshot, install, key, workdir)
     reader = await asyncio.to_thread(DesktopReader, plain, install.attachments)
+    logger.info(
+        "Signal Desktop database decrypted in %.1fs (schema %s)", time.monotonic() - t0, reader.schema_version,
+    )
     try:
         _same_account(connector, reader)
         counts = await asyncio.to_thread(
@@ -160,10 +179,21 @@ async def _import(connector: SignalConnector, st: ImportState, root: Optional[Pa
         st.conversations_total = len(convs)
         st.messages_total = sum(n for _, n in counts)
         st.stage = "Importing conversations…"
+        logger.info(
+            "Signal Desktop import: %d conversation(s) with messages (of %d), %d message(s)",
+            len(convs), len(counts), st.messages_total,
+        )
         for conv in convs:
             _check(st)
+            tc = time.monotonic()
+            before = st.messages_imported
             await _import_conversation(connector, reader, conv, st)
             st.conversations_done += 1
+            logger.debug(
+                "Signal Desktop import: conversation %d/%d (%s) %d new message(s) in %.2fs; total %d/%d",
+                st.conversations_done, st.conversations_total, conv.kind, st.messages_imported - before,
+                time.monotonic() - tc, st.messages_done, st.messages_total,
+            )
     finally:
         reader.close()
     record = {
@@ -187,6 +217,7 @@ def _same_account(connector: SignalConnector, reader: DesktopReader) -> None:
     else:
         same = not number or number == connector._number
     if not same:
+        logger.warning("Signal Desktop is signed in to a different account than %s", connector.account_key)
         raise DesktopImportError(
             f"Signal Desktop is signed in to a different Signal account ({number or aci}) than the one linked "
             f"to Mingly ({connector._number})"
@@ -308,6 +339,7 @@ async def _write(statements: list) -> None:
         except OperationalError as e:
             if "locked" not in str(e) or attempt == 5:
                 raise
+            logger.info("Signal Desktop import: database locked; retry %d of %d statement(s)", attempt + 1, len(statements))
             await asyncio.sleep(0.5 * (attempt + 1))
 
 
@@ -381,7 +413,7 @@ async def _store_files(connector, reader: DesktopReader, nconv, pairs, st: Impor
                 await asyncio.to_thread(_write_atomic, dest, data)
             except (DesktopImportError, OSError, ValueError) as e:
                 st.files_skipped += 1
-                logger.debug("Signal Desktop attachment skipped: %s", e)
+                logger.debug("Signal Desktop attachment for row %s skipped: %s", row.id, type(e).__name__, exc_info=True)
                 continue
             statements.append(update(MessageAttachment).where(MessageAttachment.id == row.id)
                               .values(local_path=str(dest.relative_to(config.DATA_DIR))))

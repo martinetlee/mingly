@@ -10,7 +10,9 @@ and the sync ``coordinator`` / ``archive``.
 
 from __future__ import annotations
 
+import logging
 import secrets
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,9 +30,12 @@ from backend.connectors.roles import (
 )
 from backend.telegram import admin, archive, dialogs, outgoing
 from backend.telegram import client as tg_client
+from backend.telegram import sync as tg_sync
 from backend.telegram.coordinator import coordinator
 from backend.telegram.runtime import runtime
 from backend.telegram.sync import bulk_sync
+
+logger = logging.getLogger(__name__)
 
 MAX_OPEN_FLOWS = 8
 
@@ -91,6 +96,16 @@ class TelegramConnector(Connector, MessageActions, DialogActions, GroupMembers, 
 
     def status(self) -> ConnectorStatus:
         return ConnectorStatus(runtime.state, runtime.last_error)
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Liveness of the Telethon client below the runtime's state: whether
+        its connection, keepalive, update and send/recv loops still run, what
+        is pending, and when an update last reached the handlers. Reads
+        Telethon 1.45 private attributes; a missing one reports None."""
+        try:
+            return _telethon_diagnostics(tg_client.get_client())
+        except Exception as e:
+            return {"diagnostics_error": repr(e)}
 
     async def fetch_attachment(self, attachment, message, conversation) -> str:
         from backend.telegram.media import download_attachment
@@ -333,8 +348,10 @@ class TelegramConnector(Connector, MessageActions, DialogActions, GroupMembers, 
         except InvalidCredentials as e:
             return self._step(flow_id, flow, str(e))
         except PhoneCodeInvalidError:
+            logger.info("Telegram sign-in: invalid code")
             return self._step(flow_id, flow, "Invalid code. Please try again.")
         except Exception as e:
+            logger.warning("Telegram sign-in step '%s' failed: %s", flow.stage, type(e).__name__, exc_info=True)
             return self._step(flow_id, flow, str(e) or type(e).__name__)
 
     async def _advance(self, flow_id: str, flow: _Flow, data: dict[str, Any]) -> AuthStep:
@@ -355,6 +372,81 @@ class TelegramConnector(Connector, MessageActions, DialogActions, GroupMembers, 
         elif flow.stage == "password":
             return self._done(flow_id, await self.sign_in_2fa(str(data.get("password", ""))))
         return self._step(flow_id, flow)
+
+
+def _running(handle: Any) -> Optional[bool]:
+    """True while an asyncio task handle runs; None when there is none."""
+    if handle is None:
+        return None
+    try:
+        return not handle.done()
+    except Exception:
+        return None
+
+
+def _call(fn: Any) -> Any:
+    try:
+        return fn() if callable(fn) else None
+    except Exception as e:
+        return f"error: {type(e).__name__}"
+
+
+def _len(obj: Any) -> Optional[int]:
+    try:
+        return len(obj) if obj is not None else None
+    except Exception:
+        return None
+
+
+def _age(ts: Optional[float], now: float) -> Optional[float]:
+    return round(now - ts, 1) if isinstance(ts, (int, float)) else None
+
+
+def _telethon_diagnostics(client: Any) -> dict[str, Any]:
+    archive_status = archive.get_status()
+    current = archive_status.get("current_chat") or {}
+    age = tg_sync.last_update_age_seconds()
+    out: dict[str, Any] = {
+        "runtime_state": runtime.state,
+        "runtime_running": runtime.running,
+        "runtime_tasks_alive": sum(1 for t in runtime._tasks if not t.done()),
+        "handlers_registered": len(runtime._handlers),
+        "last_update_received_age_s": round(age, 1) if age is not None else None,
+        "updates_received": tg_sync.updates_received,
+        "handler_failures": tg_sync.handler_failures,
+        "archive_state": archive_status.get("state"),
+        "archive_current_conversation_id": current.get("conversation_id"),
+        "archive_flood_wait_until": archive_status.get("flood_wait_until"),
+        "archive_queue": len(archive.archive._queue),
+        "rate_limiter_flood_remaining_s": coordinator.limiter.flood_remaining,
+        "client_exists": client is not None,
+    }
+    if client is None:
+        return out
+    sender = getattr(client, "_sender", None)
+    send_queue = getattr(sender, "_send_queue", None)
+    updates_error = getattr(client, "_updates_error", None)
+    updates_queue = getattr(client, "_updates_queue", None)
+    out.update({
+        "client_is_runtime_client": client is runtime._client,
+        "client_connected": _call(getattr(client, "is_connected", None)),
+        "sender_transport_connected": _call(getattr(sender, "_transport_connected", None)),
+        "sender_user_connected": getattr(sender, "_user_connected", None),
+        "sender_reconnecting": getattr(sender, "_reconnecting", None),
+        "ping_outstanding": (getattr(sender, "_ping", None) is not None) if sender is not None else None,
+        "pending_requests": _len(getattr(sender, "_pending_state", None)),
+        # MessagePacker keeps its queued states in a deque
+        "send_queue": _len(getattr(send_queue, "_deque", None)),
+        "update_loop_running": _running(getattr(client, "_updates_handle", None)),
+        "keepalive_running": _running(getattr(client, "_keepalive_handle", None)),
+        "sender_send_loop_running": _running(getattr(sender, "_send_loop_handle", None)),
+        "sender_recv_loop_running": _running(getattr(sender, "_recv_loop_handle", None)),
+        "updates_error": repr(updates_error) if updates_error is not None else None,
+        "updates_queue": _call(getattr(updates_queue, "qsize", None)),
+        "event_handler_tasks": _len(getattr(client, "_event_handler_tasks", None)),
+        "last_request_age_s": _age(getattr(client, "_last_request", None), time.time()),
+    })
+    return out
 
 
 connector = TelegramConnector()

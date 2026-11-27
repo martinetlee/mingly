@@ -7,6 +7,7 @@ import { SHORTCUTS_ENABLED_KEY, isShortcutsEnabled } from '../lib/keyboard'
 import { reportError } from '../lib/toast'
 import ModelSection from './settings/ModelSection'
 import McpSection from './settings/McpSection'
+import DeveloperSection from './settings/DeveloperSection'
 import OrganizationsSection from './settings/OrganizationsSection'
 import {
   BriefingSection, CatchUpSection, NotificationsSection, SecuritySection, TranslationSection,
@@ -48,14 +49,7 @@ export default function Settings() {
   }, [])
 
   // Local-only (this device) preferences
-  const [devMode, setDevMode] = useState(() => readLocal('developer_mode') === 'true')
   const [shortcutsEnabled, setShortcutsEnabled] = useState(isShortcutsEnabled)
-
-  const handleDevMode = (checked: boolean) => {
-    setDevMode(checked)
-    writeLocal('developer_mode', String(checked))
-    window.dispatchEvent(new Event('developer_mode_changed'))
-  }
 
   const handleShortcutsToggle = (enabled: boolean) => {
     setShortcutsEnabled(enabled)
@@ -120,23 +114,7 @@ export default function Settings() {
               </div>
             </Section>
 
-            {/* ── Developer Mode (Shield-only debugging) ── */}
-            {shield && (
-            <Section
-              title="Developer Mode"
-              description="Enable advanced features for debugging and testing the scam detection pipeline."
-            >
-              <label className="flex items-center gap-3 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={devMode}
-                  onChange={(e) => handleDevMode(e.target.checked)}
-                  className="rounded border-slate-600 bg-slate-700 text-indigo-500 focus:ring-0 h-4 w-4"
-                />
-                <span className="text-xs text-slate-300">Enable developer mode</span>
-              </label>
-            </Section>
-            )}
+            <DeveloperSection shield={shield} />
 
             {/* ── Keyboard Shortcuts ── */}
             <Section

@@ -35,6 +35,7 @@ import mimetypes
 import os
 import shutil
 import sqlite3
+import time
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -96,7 +97,12 @@ async def import_generation1(db_path: Path, *, create_schema: Callable, now: Opt
 
     report = ImportReport()
     report.backup = backups / f"{db_path.stem}-retired-gen1-{stamp}.db"
+    started = time.monotonic()
+    logger.warning(
+        "Importing generation-1 database (old media in place: %s); backing up to %s", sources.in_place, report.backup,
+    )
     _sqlite_copy(db_path, report.backup)
+    logger.info("Generation-1 backup written in %.0fms", (time.monotonic() - started) * 1000)
     try:
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_db}")
         try:
@@ -105,15 +111,20 @@ async def import_generation1(db_path: Path, *, create_schema: Callable, now: Opt
             await engine.dispose()
         await asyncio.to_thread(_import, report.backup, tmp_db, sources, staging, report, now)
     except BaseException:
+        logger.error(
+            "Generation-1 import failed after %.0fms; the original database is untouched (backup: %s)",
+            (time.monotonic() - started) * 1000, report.backup, exc_info=True,
+        )
         _remove_db(tmp_db)
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
+    logger.info("Generation-1 import built; swapping it in")
     _swap(db_path, tmp_db, staging, sources, backups / f"retired-gen1-{stamp}", journal)
     logger.warning(
-        "Imported the generation-1 database (backup: %s): %s; %d media files, %d avatars%s",
-        report.backup, ", ".join(f"{k} {v}" for k, v in report.counts.items()),
-        report.files_staged, report.avatars_staged,
+        "Imported the generation-1 database in %.0fms (backup: %s): %s; %d media files (%d missing), %d avatars%s",
+        (time.monotonic() - started) * 1000, report.backup, ", ".join(f"{k} {v}" for k, v in report.counts.items()),
+        report.files_staged, report.files_missing, report.avatars_staged,
         f"; skipped {dict(report.skipped)}" if report.skipped else "",
     )
     return report
@@ -148,6 +159,7 @@ def _link(src: Path, dest: Path) -> None:
     try:
         os.link(src, dest)
     except OSError:
+        logger.debug("Hard link failed for a media file; copying instead", exc_info=True)
         shutil.copy2(src, dest)
 
 
@@ -255,19 +267,35 @@ class _Importer:
         chats = self.old.rows("chats", "ORDER BY id")
         self_chat = next((c for c in chats if c.get("is_self") and c.get("type") == "private"), None)
         self.self_id = self_chat["telegram_id"] if self_chat else None
-        self._people(chats)
-        account_id = self._account(self_chat)
-        self._conversations(chats, account_id)
-        self._messages()
-        self._pinned(chats)
-        self._avatars()
-        self._tags_and_workspaces()
-        self._organizations_and_notes()
-        self._history_and_reviews()
-        self._briefings_and_catchup()
-        self._ai_conversations()
-        self._shield()
-        self._admin_log()
+        logger.info("Generation-1 import: %d chats, %d old tables", len(chats), len(self.old.tables))
+        self._stage("people", self._people, chats)
+        account_id = self._stage("account", self._account, self_chat)
+        self._stage("conversations", self._conversations, chats, account_id)
+        self._stage("messages", self._messages)
+        self._stage("pinned", self._pinned, chats)
+        self._stage("avatars", self._avatars)
+        self._stage("tags_and_workspaces", self._tags_and_workspaces)
+        self._stage("organizations_and_notes", self._organizations_and_notes)
+        self._stage("history_and_reviews", self._history_and_reviews)
+        self._stage("briefings_and_catchup", self._briefings_and_catchup)
+        self._stage("ai_conversations", self._ai_conversations)
+        self._stage("shield", self._shield)
+        self._stage("admin_log", self._admin_log)
+
+    def _stage(self, name: str, fn: Callable, *args: Any) -> Any:
+        """Run one import stage, logging its duration and the rows it added."""
+        before = sum(self.report.counts.values())
+        started = time.monotonic()
+        try:
+            result = fn(*args)
+        except BaseException:
+            logger.error("Generation-1 import stage %s failed", name, exc_info=True)
+            raise
+        logger.info(
+            "Generation-1 import stage %s: %d row(s) in %.0fms",
+            name, sum(self.report.counts.values()) - before, (time.monotonic() - started) * 1000,
+        )
+        return result
 
     # People ------------------------------------------------------------------
 
@@ -469,6 +497,7 @@ class _Importer:
             try:
                 peer = int(f.stem)
             except ValueError:
+                logger.debug("Old profile photo with a non-numeric name skipped")
                 continue
             if peer > 0 and peer in self.identity:
                 dest = media_paths.identity_avatar_file(self.identity[peer], media_dir=self.staging)
@@ -713,6 +742,7 @@ class _Importer:
         try:
             entries = json.loads(raw)
         except (TypeError, ValueError):
+            logger.debug("Old scam report messages unparseable; kept as is", exc_info=True)
             return raw
         for e in entries if isinstance(entries, list) else []:
             if isinstance(e, dict) and "telegram_id" in e:
@@ -725,6 +755,7 @@ class _Importer:
         try:
             data = json.loads(raw)
         except (TypeError, ValueError):
+            logger.debug("Old scam report detection (chat %s) unparseable; kept as is", chat, exc_info=True)
             return raw
         for s in data.get("scores", []) if isinstance(data, dict) else []:
             if isinstance(s, dict) and "tg_message_id" in s:
@@ -737,6 +768,7 @@ class _Importer:
         try:
             data = json.loads(r["payload_json"])
         except (TypeError, ValueError):
+            logger.debug("Old scam dismissal %s payload unparseable", r.get("id"), exc_info=True)
             data = None
         if isinstance(data, dict):
             if r["dismissal_type"] == "scammer" and "telegram_id" in data:

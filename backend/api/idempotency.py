@@ -1,10 +1,13 @@
 """Request helpers shared by the send/compose routes (chats and mail)."""
 
+import logging
 import os
 import time
 from typing import Optional
 
 from backend.jobs import await_single
+
+logger = logging.getLogger(__name__)
 
 # Completed idempotent sends: client_nonce → (expires_at, response)
 _NONCE_TTL = 600
@@ -27,6 +30,7 @@ async def idempotent(nonce: Optional[str], factory) -> dict:
         return await factory()
     hit = cached_response(nonce)
     if hit is not None:
+        logger.info("Idempotent send replayed from cache")
         return hit
     result = await await_single(f"compose:{nonce}", factory)
     _completed[nonce] = (time.monotonic() + _NONCE_TTL, result)
@@ -38,5 +42,7 @@ def cleanup_temp_files(paths: list[str]) -> None:
     for path in paths:
         try:
             os.unlink(path)
+        except FileNotFoundError:
+            logger.debug("Uploaded temp file already removed")
         except OSError:
-            pass
+            logger.warning("Could not delete uploaded temp file", exc_info=True)

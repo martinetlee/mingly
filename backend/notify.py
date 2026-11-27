@@ -35,7 +35,7 @@ def _handle_notification_click(conversation_id):
         from AppKit import NSApplication
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
     except Exception:
-        pass
+        logger.debug("Could not activate the app window", exc_info=True)
 
     # Clicks arrive on the Cocoa main thread: hand the broadcast to the
     # server loop that owns the sockets.
@@ -80,7 +80,8 @@ def send_native_notification(
             if conversation_id is not None:
                 n.setUserInfo_({"conversation_id": conversation_id})
             NSUserNotificationCenter.defaultUserNotificationCenter().deliverNotification_(n)
+            logger.debug("Native notification delivered (conversation %s)", conversation_id)
             return
         except Exception:
-            pass
+            logger.warning("Native notification failed (conversation %s)", conversation_id, exc_info=True)
     logger.debug("Native notification unavailable, skipping")

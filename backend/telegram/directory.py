@@ -52,7 +52,7 @@ async def folders(db) -> list[dict]:
     try:
         response = await client(GetDialogFiltersRequest())
     except Exception as e:
-        logger.warning("Failed to fetch dialog folders: %s", e)
+        logger.warning("Failed to fetch dialog folders: %s", type(e).__name__, exc_info=True)
         return []
     filters = response.filters if hasattr(response, "filters") else response
     dialog_filters = [f for f in filters if isinstance(f, DialogFilter)]  # skip default / chatlist
@@ -62,7 +62,7 @@ async def folders(db) -> list[dict]:
             try:
                 peers.add(tl_utils.get_peer_id(peer))
             except Exception:
-                pass
+                logger.debug("folder %s: unresolvable peer %s", f.id, type(peer).__name__, exc_info=True)
     by_peer = await ids.conversation_ids_for(db, peers)
     result = []
     for f in dialog_filters:
@@ -71,7 +71,7 @@ async def folders(db) -> list[dict]:
             try:
                 cid = by_peer.get(tl_utils.get_peer_id(peer))
             except Exception:
-                cid = None
+                cid = None  # logged while collecting peers above
             if cid is not None:
                 conversation_ids.append(cid)
         result.append({
@@ -84,6 +84,7 @@ async def folders(db) -> list[dict]:
             "include_channels": f.broadcasts,
             "include_bots": f.bots,
         })
+    logger.debug("Fetched %d dialog folders (%d peers)", len(result), len(peers))
     return result
 
 
@@ -118,7 +119,7 @@ async def search_directory(db, query: str, seen: set[int]) -> list[Union[Convers
         logger.info("Telegram directory search rate-limited (%ss)", e.seconds)
         return []
     except Exception as e:
-        logger.warning("Telegram directory search failed: %s", e)
+        logger.warning("Telegram directory search failed: %s", type(e).__name__, exc_info=True)
         return []
     entities = [(u.id, u) for u in res.users] + [(tl_utils.get_peer_id(c), c) for c in res.chats]
     stored = await ids.conversation_ids_for(db, [p for p, _ in entities if p not in seen])
@@ -142,6 +143,7 @@ async def ensure_conversation(db, peer_id: int) -> Conversation:
     try:
         entity = await client.get_entity(peer_id)
     except Exception as e:
+        logger.info("ensure_conversation: peer %s unresolvable (%s)", peer_id, type(e).__name__)
         raise NotFound(f"Could not resolve Telegram chat: {e}")
     return await ids.upsert_dialog(db, tl_utils.get_peer_id(entity), entity)
 
@@ -160,12 +162,14 @@ async def create_group(db, name: str, user_ids: list[int]) -> Conversation:
         try:
             users.append(await client.get_entity(uid))
         except Exception:
-            pass  # skip unresolvable people
+            logger.info("create_group: user %s unresolvable; skipped", uid, exc_info=True)
     if not users:
+        logger.warning("create_group: none of %d users resolved", len(user_ids))
         raise NoMembers("No valid users could be resolved")
     from telethon.tl.functions.messages import CreateChatRequest
     result = await client(CreateChatRequest(users=users, title=name))
     created = result.chats[0] if getattr(result, "chats", None) else result.updates.chats[0]
+    logger.info("Created Telegram group (peer %s) with %d members", tl_utils.get_peer_id(created), len(users))
     return await ids.upsert_dialog(db, tl_utils.get_peer_id(created), created, title=name)
 
 
@@ -175,6 +179,7 @@ async def create_channel(db, name: str, about: str) -> Conversation:
     client = await tg_client.connected_client()
     result = await client(CreateChannelRequest(title=name, about=about, megagroup=False, broadcast=True))
     created = result.chats[0]
+    logger.info("Created Telegram channel (peer %s)", tl_utils.get_peer_id(created))
     return await ids.upsert_dialog(db, tl_utils.get_peer_id(created), created, title=name)
 
 
@@ -198,6 +203,7 @@ async def join(db, link: str) -> Conversation:
         entity = await client.get_entity(public_username(link))
         result = await client(JoinChannelRequest(entity))
         joined = result.chats[0] if result.chats else entity
+    logger.info("Joined Telegram chat (peer %s, via_invite=%s)", tl_utils.get_peer_id(joined), bool(invite_hash))
     return await ids.upsert_dialog(db, tl_utils.get_peer_id(joined), joined, is_deactivated=is_deactivated(joined))
 
 
@@ -215,6 +221,7 @@ async def identity_for_user(db, user_id: int) -> Optional[Identity]:
         try:
             entity = await client.get_entity(user_id)
         except Exception:
+            logger.debug("identity_for_user: user %s unresolvable", user_id, exc_info=True)
             entity = None
     if not isinstance(entity, User):
         return None
@@ -230,6 +237,7 @@ async def resolve_username(db, name: str) -> dict:
     try:
         entity = await client.get_entity(name)
     except (ValueError, TypeError) as e:
+        logger.info("resolve_username: not found (%s)", type(e).__name__)
         raise NotFound(f"Not found: {e}")
     if isinstance(entity, User):
         ident = await ids.ensure_user_identity(db, entity)
@@ -259,6 +267,7 @@ async def fetch_profile(identity_id: int, user_id: int) -> dict:
     try:
         entity = await client.get_entity(user_id)
     except (ValueError, TypeError) as e:
+        logger.info("fetch_profile: identity %s user unresolvable (%s)", identity_id, type(e).__name__)
         raise ProfileNotFound(str(e))
     if not isinstance(entity, User):
         raise ProfileNotFound("not a user")
@@ -268,7 +277,7 @@ async def fetch_profile(identity_id: int, user_id: int) -> dict:
         from telethon.tl.functions.users import GetFullUserRequest
         bio = (await client(GetFullUserRequest(entity))).full_user.about
     except Exception:
-        pass
+        logger.debug("fetch_profile: full user for identity %s unavailable", identity_id, exc_info=True)
 
     async with AsyncSessionLocal() as db:
         ident = await ids.ensure_user_identity(db, entity, bio=bio, commit=True)

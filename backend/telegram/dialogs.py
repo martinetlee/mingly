@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 # ── dialog-list state (best effort: skipped while offline) ───────────────────
 
 async def _best_effort_client():
-    return await tg_client.connected_client(require=False)
+    client = await tg_client.connected_client(require=False)
+    if client is None:
+        logger.info("Dialog-list change skipped: Telegram client not connected")
+    return client
 
 
 async def set_dialog_pinned(conv: Conversation, pinned: bool) -> None:
@@ -39,6 +42,7 @@ async def set_dialog_pinned(conv: Conversation, pinned: bool) -> None:
         return
     entity = await client.get_input_entity(ids.peer_id_of(conv))
     await client(ToggleDialogPinRequest(peer=InputDialogPeer(peer=entity), pinned=pinned))
+    logger.debug("Dialog pin set: conversation %s pinned=%s", conv.id, pinned)
 
 
 async def set_dialog_archived(conv: Conversation, archived: bool) -> None:
@@ -51,6 +55,7 @@ async def set_dialog_archived(conv: Conversation, archived: bool) -> None:
     folder_id = 1 if archived else 0  # 1 = Archive folder
     entity = await client.get_input_entity(ids.peer_id_of(conv))
     await client(EditPeerFoldersRequest(folder_peers=[InputFolderPeer(peer=entity, folder_id=folder_id)]))
+    logger.debug("Dialog archive set: conversation %s archived=%s", conv.id, archived)
 
 
 async def set_dialog_muted(conv: Conversation, muted: bool, until: Optional[datetime]) -> None:
@@ -66,6 +71,7 @@ async def set_dialog_muted(conv: Conversation, muted: bool, until: Optional[date
     await client(UpdateNotifySettingsRequest(
         peer=InputNotifyPeer(peer=entity), settings=InputPeerNotifySettings(mute_until=mute_until),
     ))
+    logger.debug("Dialog mute set: conversation %s muted=%s", conv.id, muted)
 
 
 # ── members & presence ───────────────────────────────────────────────────────
@@ -101,6 +107,7 @@ async def list_members(conv: Conversation, limit: int) -> list[dict]:
             })
         await db.commit()
     members.sort(key=lambda m: (_ROLE_ORDER.get(m["role"], 2), m["name"].lower()))
+    logger.debug("Listed %d members of conversation %s (limit %d)", len(members), conv.id, limit)
     return members
 
 
@@ -118,6 +125,7 @@ async def presence(conv: Conversation) -> dict:
             return {"status": "unknown"}
         return status_info(getattr(user, "status", None)) or {"status": "unknown"}
     except Exception as e:
+        logger.info("Presence for conversation %s unavailable: %s", conv.id, type(e).__name__, exc_info=True)
         return {"status": "unknown", "error": str(e)}
 
 
@@ -182,7 +190,11 @@ async def search_messages(query: str) -> list[dict]:
     from telethon.tl.types import InputMessagesFilterEmpty, InputPeerEmpty
 
     client = await tg_client.connected_client(require=False)
-    if not client or not await coordinator.limiter.acquire(1, max_wait=2):
+    if not client:
+        logger.debug("Global message search skipped: no connected client")
+        return []
+    if not await coordinator.limiter.acquire(1, max_wait=2):
+        logger.debug("Global message search skipped: rate limited")
         return []
     try:
         result = await client(SearchGlobalRequest(
@@ -194,7 +206,7 @@ async def search_messages(query: str) -> list[dict]:
         logger.info("Global message search rate-limited (%ss)", e.seconds)
         return []
     except Exception as e:
-        logger.warning("Global message search failed: %s", e)
+        logger.warning("Global message search failed: %s", type(e).__name__, exc_info=True)
         return []
 
     # Keyed by marked peer id: raw user/chat/channel ids can collide.
@@ -235,6 +247,7 @@ async def search_messages(query: str) -> list[dict]:
                 "conversation_kind": conv.kind,
                 "messages": messages,
             })
+    logger.debug("Global message search: %d conversations", len(results))
     return results
 
 
@@ -263,4 +276,6 @@ async def sync_address_book(configured: bool) -> Optional[dict]:
             contact_ids.append((await ids.ensure_user_identity(db, u, is_contact=True)).id)
         await crud.set_address_book(db, ids.CHANNEL, contact_ids)
         await db.commit()
-    return {"imported": len(set(contact_ids) - was_contact), "total": len(users)}
+    imported = len(set(contact_ids) - was_contact)
+    logger.info("Telegram address book synced: %d contacts, %d newly imported", len(users), imported)
+    return {"imported": imported, "total": len(users)}

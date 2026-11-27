@@ -1,20 +1,62 @@
 import asyncio
+import logging
+import sys
 import threading
 
-from backend.api.router import create_app
-from backend.config import API_HOST, API_PORT
-from backend.db.startup import init_db
-from backend.connectors.manager import manager
-from backend.llm.registry import get_registry
-from backend.llm.config import load_registry_config
-from backend.briefing_scheduler import start_briefing_scheduler
-from backend.catchup_summary_scheduler import start_catchup_summary_scheduler
-from backend.scam.pipeline import init_pipeline_manager
-from backend.scam.service import init_scam_service
-from backend.tasks import spawn
-from backend.features import shield_enabled
+from backend import logs, prefs as _prefs
+
+# First, before anything can log: the packaged app has no console, so a log
+# file is the only place errors survive (backend/logs.py). Tests keep their
+# own logging.
+if "pytest" not in sys.modules:
+    logs.setup_logging(_prefs.get_developer_mode())
+
+from backend.api.router import create_app  # noqa: E402
+from backend.config import API_HOST, API_PORT  # noqa: E402
+from backend.db.startup import init_db  # noqa: E402
+from backend.connectors.manager import manager  # noqa: E402
+from backend.llm.registry import get_registry  # noqa: E402
+from backend.llm.config import load_registry_config  # noqa: E402
+from backend.briefing_scheduler import start_briefing_scheduler  # noqa: E402
+from backend.catchup_summary_scheduler import start_catchup_summary_scheduler  # noqa: E402
+from backend.scam.pipeline import init_pipeline_manager  # noqa: E402
+from backend.scam.service import init_scam_service  # noqa: E402
+from backend.tasks import spawn  # noqa: E402
+from backend.features import shield_enabled  # noqa: E402
+
+logger = logging.getLogger("backend.main")
 
 app = create_app()
+
+
+def _log_startup_banner() -> None:
+    import os
+    import platform
+    from datetime import datetime
+
+    from backend.config import DATA_DIR
+
+    build = "dev"
+    if getattr(sys, "frozen", False):
+        try:
+            build = datetime.fromtimestamp(os.path.getmtime(sys.executable)).isoformat(timespec="seconds")
+        except OSError:
+            build = "unknown"
+    from importlib import metadata
+
+    def version(dist: str) -> str:
+        try:
+            return metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            return "?"
+    # WARNING so the banner lands in the log in either tier: every session
+    # in the file starts with what was running.
+    logger.warning(
+        "Mingly starting: pid=%s port=%s build=%s data_dir=%s python=%s macos=%s "
+        "telethon=%s fastapi=%s sqlalchemy=%s developer_mode=%s",
+        os.getpid(), API_PORT, build, DATA_DIR, platform.python_version(), platform.mac_ver()[0] or "?",
+        version("telethon"), version("fastapi"), version("sqlalchemy"), logs.developer_mode_enabled(),
+    )
 
 
 def _start_shield() -> None:
@@ -36,7 +78,10 @@ def _start_shield() -> None:
 
 @app.on_event("startup")
 async def on_startup():
+    logs.attach_to_loop(asyncio.get_running_loop())
+    _log_startup_banner()
     await init_db()
+    logger.info("Database ready")
 
     # Restore LLM registry from persisted config
     cfg = load_registry_config()
@@ -45,7 +90,7 @@ async def on_startup():
         try:
             registry.add(instance_cfg)
         except Exception:
-            pass  # unknown provider etc — skip silently
+            logger.warning("Skipping LLM instance %r from config", getattr(instance_cfg, "name", "?"), exc_info=True)
     # Start the background briefing scheduler (runs regardless of Telegram auth)
     start_briefing_scheduler()
     # Start the catch-up summary scheduler
@@ -66,14 +111,17 @@ async def on_startup():
     if vault_status() == "unlocked":
         spawn(manager.start_all(), name="startup_connectors")
 
+    from backend.diagnostics import start_diagnostics
+    start_diagnostics()
+    logger.info("Startup complete")
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    logger.warning("Mingly shutting down")
     await manager.stop_all()
 
 if __name__ == "__main__":
-    import sys
-
     import uvicorn
     import webview
 
@@ -87,10 +135,14 @@ if __name__ == "__main__":
     try:
         acquire_instance_lock(API_PORT)
     except InstanceAlreadyRunning as e:
+        logger.warning("Another instance is running (pid %s, port %s); focusing it and exiting", e.pid, e.port)
         focus_existing_instance(e.port)
         sys.exit(0)
 
-    server = uvicorn.Server(uvicorn.Config(app, host=API_HOST, port=API_PORT, log_level="info"))
+    logs.install_signal_handlers()
+    # log_config=None: uvicorn logs through our handlers (backend/logs.py)
+    # instead of installing its own stderr config.
+    server = uvicorn.Server(uvicorn.Config(app, host=API_HOST, port=API_PORT, log_config=None))
 
     def run_server():
         loop = asyncio.new_event_loop()
@@ -103,7 +155,7 @@ if __name__ == "__main__":
     # Wait for the readiness signal (migrations may take a while); bail out
     # if the server thread died during startup.
     if not wait_until_ready(API_PORT, t):
-        print("Mingly failed to start; see the log for details.", file=sys.stderr)
+        logger.critical("Mingly failed to start (server never became ready); see the traceback above")
         sys.exit(1)
 
     # Expose Python functions to JavaScript via window.pywebview.api
@@ -127,8 +179,8 @@ if __name__ == "__main__":
                     dest = result if isinstance(result, str) else result[0]
                     shutil.copy2(temp_path, dest)
                     return dest
-            except Exception as e:
-                print(f"Save dialog error: {e}")
+            except Exception:
+                logger.exception("Save dialog failed")
             return None
 
     window = webview.create_window(
@@ -154,4 +206,5 @@ if __name__ == "__main__":
     server.should_exit = True
     t.join(timeout=15)
     if t.is_alive():
-        print("Mingly: server shutdown timed out; exiting anyway.", file=sys.stderr)
+        logger.error("Server shutdown timed out after 15s; exiting anyway")
+        logs.dump_threads("shutdown timed out")  # where it hung, for next time

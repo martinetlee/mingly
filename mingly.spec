@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for Mingly.app (macOS)
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 block_cipher = None
 
@@ -20,7 +20,8 @@ a = Analysis(
         ('backend/scam/scenarios.json', 'backend/scam'),
         ('backend/scam/default_pipeline.json', 'backend/scam'),
         ('backend/scam/default_signatures.json', 'backend/scam'),
-    ],
+    # Package versions for the startup banner in the log (backend/main.py)
+    ] + copy_metadata('telethon') + copy_metadata('fastapi') + copy_metadata('sqlalchemy'),
     hiddenimports=backend_modules + [
         # pywebview / macOS WebKit
         'webview',

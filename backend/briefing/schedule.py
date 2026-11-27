@@ -30,6 +30,8 @@ def parse_day(value: Optional[str]) -> int:
     try:
         return WEEKDAYS.index(str(value).strip().lower())
     except ValueError:
+        if value:
+            logger.warning("Invalid briefing_day %r; using Monday", value)
         return 0
 
 
@@ -39,6 +41,7 @@ def parse_last_run(value: Optional[str]) -> Optional[datetime]:
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
+        logger.warning("Unparseable briefing_last_run %r; treating as never run", value)
         return None
     if dt.tzinfo is not None:
         dt = dt.astimezone().replace(tzinfo=None)  # → naive local

@@ -68,6 +68,7 @@ async def intelligence_status():
     try:
         provider = get_provider("intelligence")
     except LLMUnavailable:
+        logger.debug("Intelligence status: no LLM configured")
         return {"configured": False, "model": None}
     return {"configured": True, "model": getattr(provider, "model", None)}
 

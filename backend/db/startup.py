@@ -3,6 +3,7 @@ generation-1 one (backend/db/legacy_import.py), and run pending migrations."""
 
 import logging
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -39,12 +40,14 @@ def _generation_number(gen: str) -> Optional[int]:
     try:
         return int(gen)
     except ValueError:
+        logger.warning("Unreadable schema generation stamp %r", gen[:32])
         return None
 
 
 async def create_fresh_schema(engine) -> None:
     """The full current schema on an empty database: create_all, the
     generation stamp, then the migrations (recorded as applied)."""
+    logger.info("Creating a fresh schema (generation %s)", SCHEMA_GENERATION)
     async with engine.connect() as conn:
         await conn.run_sync(database.Base.metadata.create_all)
         await conn.execute(insert(SchemaMeta).values(key="schema_generation", value=SCHEMA_GENERATION))
@@ -66,10 +69,12 @@ async def _upgrade_old_database(path: Path) -> Optional[Path]:
     if not path.exists():
         return None
     gen = _schema_generation(path)
+    logger.info("Database schema generation: %s (build: %s)", gen if gen is not None else "new file", SCHEMA_GENERATION)
     if gen is None or gen == SCHEMA_GENERATION:
         return None
     number = _generation_number(gen)
     if number is None or number > int(SCHEMA_GENERATION):
+        logger.error("Database schema generation %r is newer than this build's; refusing to start", gen[:32])
         raise NewerSchemaError(
             f"{path} has schema generation {gen!r}, newer than this build's {SCHEMA_GENERATION!r}. "
             "Run a newer Mingly build, or move the file away to start fresh; it was left untouched."
@@ -91,14 +96,18 @@ async def _upgrade_old_database(path: Path) -> Optional[Path]:
 async def init_db():
     """Create the schema on a fresh DB, upgrade one from an older schema
     generation, and run pending migrations."""
+    started = time.monotonic()
     engine = database.engine
     if engine.url.database:
-        await _upgrade_old_database(Path(engine.url.database))
+        backup = await _upgrade_old_database(Path(engine.url.database))
+        if backup is not None:
+            logger.info("Old-generation database replaced; backup at %s", backup)
 
     async with engine.connect() as conn:
         fresh = not await conn.run_sync(lambda c: inspect(c).has_table("schema_meta"))
     if fresh:
         await create_fresh_schema(engine)
+        logger.info("Database initialized (fresh) in %.0fms", (time.monotonic() - started) * 1000)
         return
     async with engine.connect() as conn:
         # Tables added since are created; existing tables are left alone
@@ -108,3 +117,4 @@ async def init_db():
         # Each migration commits atomically with its schema_migrations row; a
         # failure rolls it back and aborts startup.
         await run_migrations(conn)
+    logger.info("Database initialized in %.0fms", (time.monotonic() - started) * 1000)

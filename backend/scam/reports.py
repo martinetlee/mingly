@@ -1,6 +1,7 @@
 """Writes from the Shield screens: scam reports and feedback (uploaded by
 cloud sync; feedback is pushed right away when the cloud is configured)."""
 
+import logging
 import json
 import uuid
 from datetime import datetime
@@ -14,6 +15,8 @@ from backend.errors import InvalidRequest, NotFound
 from backend.scam.analytics import get_analytics_tracker
 from backend.scam import cloud_sync
 from backend.serialization import iso_utc
+
+logger = logging.getLogger(__name__)
 
 
 async def create_report(*, reported_identity_id: int, reported_in_conversation_id: int, reporter_verdict: str,
@@ -144,6 +147,7 @@ async def submit_feedback(*, feedback_type: str, message: str, related_conversat
         try:
             synced = await sync_mgr.upload_feedback(feedback.id)
         except Exception as e:
+            logger.warning("Shield feedback %s upload failed; saved locally", feedback.id, exc_info=True)
             sync_error = str(e)
 
     return {

@@ -113,7 +113,8 @@ async def _llm_summarize(
     except (LLMUnavailable, LLMModelMissing):
         raise
     except LLMError as e:
-        logger.warning("LLM summarization failed for conversation %s: %s", title, e)
+        logger.warning("Catch-up LLM summary failed error=%s status=%s; using rule-based summary",
+                       type(e).__name__, e.status_code, exc_info=True)
         return None
     summary = (response.content or "").strip()
     return summary or None
@@ -147,6 +148,7 @@ def get_summary_interval_minutes() -> int:
     try:
         return max(5, min(1440, int(val)))
     except (TypeError, ValueError):
+        logger.warning("Invalid catchup_summary_interval_minutes %r; using %d", val, DEFAULT_INTERVAL_MINUTES)
         return DEFAULT_INTERVAL_MINUTES
 
 
@@ -246,6 +248,8 @@ async def generate_summary_for_conversation(db, conversation_id: int, use_llm: b
             summary_text = "New conversation awaiting your first reply."
 
     clean_messages = [{k: v for k, v in m.items() if k != "_context"} for m in summary_messages]
+    logger.debug("Catch-up summary conversation_id=%d messages=%d use_llm=%s degraded=%s anchor=%s",
+                 conversation_id, len(summary_messages), use_llm, degraded, anchor_date is not None)
     return {
         "summary": summary_text,
         "summary_messages": clean_messages[-5:],
@@ -308,23 +312,29 @@ async def generate_all_summaries(
         conversation_ids = await needs_reply_conversation_ids()
     if progress is not None:
         progress.update(total=len(conversation_ids), done=0)
+    started = time.monotonic()
+    logger.info("Catch-up summaries started: %d conversation(s), force=%s", len(conversation_ids), force)
 
     async with AsyncSessionLocal() as db:
         orgs = await OrgDirectory.load(db)  # once per batch, not per conversation
 
     count = 0
+    fresh = 0
+    errors = 0
     use_llm = True
     for conversation_id in conversation_ids:
         # One fresh session per conversation: a failure can only poison its own session.
         async with AsyncSessionLocal() as db:
             try:
                 if not force and await _is_fresh(db, conversation_id, llm_available=use_llm):
+                    fresh += 1
                     continue
                 try:
                     result = await generate_summary_for_conversation(db, conversation_id, use_llm=use_llm, orgs=orgs)
                 except (LLMUnavailable, LLMModelMissing) as exc:
                     # Model is down: don't hammer it for every conversation; fall back to rule-based.
-                    logger.warning("Catch-up summaries: LLM unavailable (%s); using rule-based summaries.", exc)
+                    logger.warning("Catch-up summaries: LLM unavailable (%s, conversation_id=%d); "
+                                   "using rule-based summaries.", type(exc).__name__, conversation_id)
                     use_llm = False
                     if progress is not None:
                         progress["llm_error"] = str(exc)
@@ -333,10 +343,13 @@ async def generate_all_summaries(
                 await _upsert_summary(db, conversation_id, result)
                 count += 1
             except Exception:
+                errors += 1
                 logger.exception("Failed to generate summary for conversation %d", conversation_id)
             finally:
                 if progress is not None:
                     progress["done"] = progress.get("done", 0) + 1
+    logger.info("Catch-up summaries finished: written=%d fresh_skipped=%d errors=%d llm=%s in %.1fs",
+                count, fresh, errors, use_llm, time.monotonic() - started)
     return count
 
 
@@ -356,6 +369,7 @@ def start_generation(conversation_ids: Optional[List[int]] = None, *, force: boo
     Returns (status_dict, started)."""
     global _last_job
     if jobs.get_running(JOB_KEY) is not None:
+        logger.debug("Catch-up summary job already running; joined")
         return get_job_status(), False
 
     state = {
@@ -377,6 +391,7 @@ def start_generation(conversation_ids: Optional[List[int]] = None, *, force: boo
             n = await generate_all_summaries(conversation_ids, force=force, progress=state)
             state.update(status="done", summaries_generated=n)
         except Exception as exc:
+            logger.warning("Catch-up summary job %s failed: %s", state["job_id"], type(exc).__name__)
             state.update(status="error", error=str(exc))
             raise
         finally:
@@ -385,7 +400,7 @@ def start_generation(conversation_ids: Optional[List[int]] = None, *, force: boo
                 from backend.ws.manager import ws_manager
                 await ws_manager.broadcast({"type": "catchup_summaries_updated", "job_id": state["job_id"]})
             except Exception:
-                pass
+                logger.warning("Catch-up summaries: WS broadcast failed", exc_info=True)
         return state
 
     jobs.run_single(JOB_KEY, body)

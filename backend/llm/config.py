@@ -1,9 +1,12 @@
 import copy
 import json
+import logging
 import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,6 +41,8 @@ def load_registry_config() -> LLMRegistryConfig:
     try:
         st = path.stat()
     except FileNotFoundError:
+        # Normal before the first model is set up; called on every LLM call, so no traceback.
+        logger.debug("No llm_config.json yet; using an empty LLM config")
         return LLMRegistryConfig()
     key = (str(path), st.st_mtime_ns, st.st_size)
     if _cache is not None and _cache[0] == key:
@@ -61,6 +66,7 @@ def _parse(path: Path) -> LLMRegistryConfig:
             orchestrator_prompt=data.get("orchestrator_prompt", ""),
         )
     except Exception:
+        logger.warning("llm_config.json is unreadable; using an empty LLM config", exc_info=True)
         return LLMRegistryConfig()
 
 
@@ -77,3 +83,5 @@ def save_registry_config(config: LLMRegistryConfig) -> None:
     os.replace(tmp, path)
     global _cache
     _cache = None
+    logger.info("LLM config saved (instances=%d, orchestrator=%s)", len(config.instances),
+                config.orchestrator_name or "-")

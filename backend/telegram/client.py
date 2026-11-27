@@ -7,6 +7,7 @@ lock). Everything else obtains a connected client through
 """
 
 import logging
+import time
 from typing import Optional, Tuple
 
 from telethon import TelegramClient
@@ -52,15 +53,22 @@ async def connected_client(require: bool = True) -> Optional[TelegramClient]:
             raise TelegramUnavailable()
         return None
     if not c.is_connected():
+        logger.info("connected_client: client is disconnected; reconnecting (require=%s)", require)
+        t0 = time.monotonic()
         async with connect_lock:
             if not c.is_connected():
                 try:
                     await c.connect()
                 except Exception as e:
-                    logger.warning("Telegram reconnect failed: %s", e)
+                    logger.warning("Telegram reconnect failed after %.2fs: %s: %s",
+                                   time.monotonic() - t0, type(e).__name__, e, exc_info=True)
                     if require:
                         raise TelegramUnavailable(f"Telegram reconnect failed: {e}") from e
                     return None
+                logger.info("connected_client: reconnected in %.2fs", time.monotonic() - t0)
+            else:
+                logger.info("connected_client: reconnected by another caller while waiting (%.2fs)",
+                            time.monotonic() - t0)
     return c
 
 
@@ -87,21 +95,32 @@ async def _create_client() -> bool:
     global _client
     old, _client = _client, None
     if old is not None:
+        logger.info("Disconnecting previous Telegram client before creating a new one")
         try:
             await old.disconnect()
         except Exception:
             logger.warning("Disconnecting previous Telegram client failed", exc_info=True)
     api_id, api_hash = _get_api_credentials()
     session_string = get_secret("telegram_session") or ""
+    logger.info("Creating Telegram client (stored session=%s)", bool(session_string))
     client = TelegramClient(StringSession(session_string), api_id, api_hash, receive_updates=True)
     _client = client
-    await client.connect()
-    return await client.is_user_authorized()
+    t0 = time.monotonic()
+    try:
+        await client.connect()
+    except Exception as e:
+        logger.warning("Telegram client connect failed after %.2fs (%s)", time.monotonic() - t0,
+                       type(e).__name__, exc_info=True)
+        raise
+    authorized = await client.is_user_authorized()
+    logger.info("Telegram client connected in %.2fs (authorized=%s)", time.monotonic() - t0, authorized)
+    return authorized
 
 
 async def persist_session() -> None:
     """Save the current session string to the vault."""
     save_secret("telegram_session", _client.session.save())
+    logger.info("Persisted Telegram session to the vault")
 
 
 async def get_me():
@@ -114,21 +133,31 @@ async def log_out() -> None:
     global _client
     client, _client = _client, None
     if client is None:
+        logger.info("Telegram log_out: no client")
         return
     try:
         if not client.is_connected():
             await client.connect()
-        await client.log_out()
+        ok = await client.log_out()
+        logger.info("Telegram log_out completed (server ack=%s)", ok)
     except Exception:
         logger.warning("Telegram log_out failed; disconnecting only", exc_info=True)
         try:
             await client.disconnect()
         except Exception:
-            pass
+            logger.warning("Telegram disconnect after failed log_out also failed", exc_info=True)
 
 
 async def disconnect() -> None:
     global _client
     client, _client = _client, None
-    if client is not None:
+    if client is None:
+        logger.debug("Telegram disconnect: no client")
+        return
+    t0 = time.monotonic()
+    try:
         await client.disconnect()
+    except Exception:
+        logger.warning("Telegram disconnect failed after %.2fs", time.monotonic() - t0, exc_info=True)
+        raise
+    logger.info("Telegram client disconnected in %.2fs", time.monotonic() - t0)

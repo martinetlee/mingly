@@ -3,6 +3,7 @@ tokens, failure lists). Channel-neutral: a connector's loops each own
 top-level keys and merge them without overwriting each other's."""
 
 import json
+import logging
 import re
 from typing import Any
 
@@ -11,6 +12,8 @@ from sqlalchemy import case, func, update
 from backend.db import crud
 from backend.db.database import AsyncSessionLocal
 from backend.db.models import Account
+
+logger = logging.getLogger(__name__)
 
 
 async def load_sync_state(account_id: int) -> dict:
@@ -21,8 +24,12 @@ async def load_sync_state(account_id: int) -> dict:
     try:
         state = json.loads(acc.sync_state_json) if acc is not None and acc.sync_state_json else {}
     except ValueError:
+        logger.warning("Account %s: sync_state_json is not valid JSON; treating as empty", account_id, exc_info=True)
         return {}
-    return state if isinstance(state, dict) else {}
+    if not isinstance(state, dict):
+        logger.warning("Account %s: sync_state_json is a %s, not an object; treating as empty", account_id, type(state).__name__)
+        return {}
+    return state
 
 
 async def merge_sync_state(account_id: int, **values: Any) -> None:
@@ -41,3 +48,4 @@ async def merge_sync_state(account_id: int, **values: Any) -> None:
         await db.execute(update(Account).where(Account.id == account_id)
                          .values(sync_state_json=func.json_set(current, *args)))
         await db.commit()
+    logger.debug("Account %s: merged sync state keys %s", account_id, sorted(values))

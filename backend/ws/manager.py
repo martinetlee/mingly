@@ -31,36 +31,50 @@ class WebSocketManager:
         await ws.accept()
         self._loop = asyncio.get_running_loop()
         self._tokens[ws] = token
+        logger.info("WebSocket connected (%d open)", len(self._tokens))
 
     def disconnect(self, ws: WebSocket):
-        self._tokens.pop(ws, None)
+        if self._tokens.pop(ws, None) is not None:
+            logger.info("WebSocket disconnected (%d open)", len(self._tokens))
 
     async def _close(self, ws: WebSocket, code: int, reason: str) -> None:
         self.disconnect(ws)
         try:
             await ws.close(code=code, reason=reason)
         except Exception:
-            pass  # already closed by the peer
+            logger.debug("WebSocket close failed (already closed by the peer?)", exc_info=True)
 
     async def evict_invalid(self) -> int:
         """Close sockets whose session token was revoked or has expired."""
         stale = [ws for ws, tok in list(self._tokens.items()) if not sessions.is_valid_session_token(tok)]
         for ws in stale:
             await self._close(ws, SESSION_ENDED_CODE, "Session ended")
+        if stale:
+            logger.info("Evicted %d WebSocket(s) with an ended session", len(stale))
         return len(stale)
 
     async def close_all(self, code: int = SESSION_ENDED_CODE, reason: str = "Session ended") -> None:
+        if self._tokens:
+            logger.info("Closing all %d WebSocket(s) (code %d)", len(self._tokens), code)
         for ws in list(self._tokens):
             await self._close(ws, code, reason)
 
     async def broadcast(self, data: dict):
         await self.evict_invalid()
         msg = json.dumps(data, default=str)
-        for ws in list(self._tokens):
+        targets = list(self._tokens)
+        dropped = 0
+        for ws in targets:
             try:
                 await ws.send_text(msg)
-            except Exception:
+            except Exception as exc:
+                dropped += 1
+                logger.debug("WebSocket send failed: %s", type(exc).__name__)
                 self.disconnect(ws)
+        if dropped:
+            logger.warning(
+                "Broadcast %r: dropped %d of %d client(s) after send failure", data.get("type"), dropped, len(targets),
+            )
 
     def broadcast_threadsafe(self, data: dict) -> Optional[concurrent.futures.Future]:
         """Broadcast from a non-server thread (e.g. the Cocoa main thread).
@@ -70,6 +84,7 @@ class WebSocketManager:
         """
         loop = self._loop
         if loop is None or loop.is_closed():
+            logger.debug("Threadsafe broadcast %r skipped: no server loop yet", data.get("type"))
             return None
         return asyncio.run_coroutine_threadsafe(self.broadcast(data), loop)
 
@@ -83,6 +98,7 @@ def _evict_on_revocation() -> None:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        logger.debug("Session revoked outside the event loop; sockets rechecked on next broadcast")
         return
     spawn(ws_manager.evict_invalid(), name="ws_evict_invalid")
 

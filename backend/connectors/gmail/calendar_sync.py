@@ -31,8 +31,10 @@ in the sync state (``calendar.calendars`` / ``calendar.event_colors``).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -58,6 +60,14 @@ WINDOW_REFRESH = timedelta(days=1)
 PAGE_SIZE = 250
 PRIMARY = "primary"
 STATE_KEY = "calendar"
+
+
+def cal_ref(calendar_id: str) -> str:
+    """A calendar id for the log: ``primary``, else a short hash (ids are
+    often an email address)."""
+    if calendar_id == PRIMARY:
+        return PRIMARY
+    return "cal-" + hashlib.sha1(calendar_id.encode()).hexdigest()[:8]
 
 
 def selected_calendars(account_id: int) -> list[str]:
@@ -99,7 +109,7 @@ def _parse_instant(value: str, tz_name: Optional[str] = None) -> datetime:
                 from zoneinfo import ZoneInfo
                 tz = ZoneInfo(tz_name)
             except Exception:
-                pass
+                logger.debug("Unknown event time zone %r; treating as UTC", tz_name, exc_info=True)
         dt = dt.replace(tzinfo=tz)
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
@@ -182,6 +192,7 @@ def event_fields(event: dict, calendar_id: str, event_colors: Optional[dict] = N
         try:
             updated = _parse_instant(event["updated"])
         except ValueError:
+            logger.debug("Event %s: unparseable 'updated' timestamp", event.get("id"))
             updated = None
     call_url, call_name = conference(event)
     return {
@@ -220,6 +231,10 @@ class CalendarSync:
         self.api = api
         self.error: Optional[str] = None
         self.last_sync_at: Optional[datetime] = None
+        # For diagnostics(): monotonic time of the last pass (ok or not)
+        self.last_sync_mono: Optional[float] = None
+        self.last_sync_ok: Optional[bool] = None
+        self.consecutive_failures = 0
         self._wake = asyncio.Event()
         self._event_colors: dict = {}
         self._rules: dict = {}  # series id → its RRULE (None: the series has none)
@@ -229,40 +244,58 @@ class CalendarSync:
 
     async def run(self) -> None:
         failures = 0
+        logger.info("Calendar sync loop started for account %s", self.account_id)
         while True:
             try:
                 await self.sync_once()
                 failures = 0
                 self.error = None
+                self.last_sync_ok = True
                 delay = POLL_INTERVAL
             except asyncio.CancelledError:
+                logger.info("Calendar sync loop for account %s cancelled", self.account_id)
                 raise
             except GmailAuthError as e:
                 # The mail loop reports the lost grant; a re-auth restarts both.
                 self.error = f"Sign in again: {e}"
+                self.last_sync_ok, self.last_sync_mono = False, time.monotonic()
+                logger.warning(
+                    "Calendar sync for account %s: authorization lost (status=%s); loop exits until re-auth",
+                    self.account_id, e.status,
+                )
                 return
             except GmailError as e:
                 failures += 1
                 self.error = str(e)
+                self.last_sync_ok = False
                 delay = min(e.retry_after or BACKOFF_BASE * 2 ** (failures - 1), BACKOFF_MAX)
-                logger.info("Calendar sync for account %s failed: %s", self.account_id, e)
+                logger.warning(
+                    "Calendar sync for account %s failed: status=%s retryable=%s; failure #%d, backing off %.0fs",
+                    self.account_id, e.status, e.retryable, failures, delay,
+                )
             except Exception as e:
                 logger.exception("Calendar sync failed for account %s", self.account_id)
                 failures += 1
                 self.error = str(e) or type(e).__name__
+                self.last_sync_ok = False
                 delay = min(BACKOFF_BASE * 2 ** (failures - 1), BACKOFF_MAX)
+                logger.info("Calendar sync for account %s: failure #%d, backing off %.0fs", self.account_id, failures, delay)
+            self.last_sync_mono = time.monotonic()
+            self.consecutive_failures = failures
             await self._sleep(delay)
 
     async def _sleep(self, seconds: float) -> None:
         try:
             await asyncio.wait_for(self._wake.wait(), timeout=seconds)
+            logger.debug("Calendar sync for account %s woken early", self.account_id)
         except asyncio.TimeoutError:
-            pass
+            pass  # the normal poll interval elapsed
         self._wake.clear()
 
     async def sync_once(self) -> bool:
         """Sync every selected calendar once. Returns whether anything changed."""
 
+        t0 = time.monotonic()
         calendars = selected_calendars(self.account_id)
         state = (await load_sync_state(self.account_id)).get(STATE_KEY) or {}
         meta = await self._calendar_meta(state)
@@ -274,20 +307,32 @@ class CalendarSync:
             dropped = await crud.prune_calendar_events(db, self.account_id, keep_calendars=calendars)
             await db.commit()
         changed |= bool(dropped)
+        if dropped:
+            logger.info("Calendar account %s: pruned %s event(s) of unselected calendars", self.account_id, dropped)
         tokens = {c: t for c, t in tokens.items() if c in calendars}
+        total = 0
+        full_pulls = 0
         windows = {c: w for c, w in windows.items() if c in calendars}
         for cal in calendars:
             token = tokens.get(cal) if not _window_due(windows.get(cal)) else None
             try:
                 token, n, full = await self._sync_calendar(cal, token)
             except GmailNotFound:
-                logger.info("Calendar %s of account %s not found; skipped", cal, self.account_id)
+                logger.info("Calendar %s of account %s not found; skipped", cal_ref(cal), self.account_id)
                 tokens.pop(cal, None)
                 windows.pop(cal, None)
                 continue
             changed |= bool(n)
+            total += n
+            full_pulls += int(full)
+            logger.debug(
+                "Calendar %s of account %s: %d event(s) stored/removed (%s)", cal_ref(cal), self.account_id, n,
+                "window pull" if full else "incremental",
+            )
             if token:
                 tokens[cal] = token
+            else:
+                logger.info("Calendar %s of account %s: Google returned no sync token", cal_ref(cal), self.account_id)
             if full:
                 windows[cal] = datetime.utcnow().isoformat()
             await merge_sync_state(self.account_id, calendar={
@@ -298,6 +343,13 @@ class CalendarSync:
         await merge_sync_state(self.account_id, calendar={
             **meta, "sync_tokens": tokens, "window_synced_at": windows, "last_sync_at": self.last_sync_at.isoformat(),
         })
+        self.last_sync_mono = time.monotonic()
+        log = logger.info if changed else logger.debug
+        log(
+            "Calendar sync for account %s in %.2fs: %d calendar(s), %d window pull(s), %d event(s) upserted/removed, "
+            "changed=%s",
+            self.account_id, time.monotonic() - t0, len(calendars), full_pulls, total, changed,
+        )
         if changed:
             from backend.ws.manager import ws_manager
             await ws_manager.broadcast({"type": "calendar_synced", "account_id": self.account_id})
@@ -322,7 +374,10 @@ class CalendarSync:
         except GmailAuthError:
             raise
         except GmailError as e:
-            logger.info("Calendar list / colours of account %s unavailable: %s", self.account_id, e)
+            logger.info(
+                "Calendar list / colours of account %s unavailable (status=%s); using stored ones",
+                self.account_id, e.status,
+            )
         return meta
 
     async def _series_rules(self, calendar_id: str, items: list) -> None:
@@ -346,7 +401,9 @@ class CalendarSync:
             except GmailAuthError:
                 raise
             except GmailError as e:
-                logger.info("Recurring series %s of account %s unreadable: %s", series, self.account_id, e)
+                logger.info(
+                    "Recurring series %s of account %s unreadable (status=%s)", series, self.account_id, e.status,
+                )
                 continue
             rules = [str(r) for r in master.get("recurrence") or [] if str(r).upper().startswith("RRULE:")]
             self._rules[series] = rules[0] if rules else None
@@ -363,7 +420,7 @@ class CalendarSync:
                 if e.status != 410:
                     raise
                 logger.info("Calendar sync token expired for %s (account %s); full resync",
-                            calendar_id, self.account_id)
+                            cal_ref(calendar_id), self.account_id)
         now = datetime.utcnow()
         start, end = now - timedelta(days=WINDOW_PAST_DAYS), now + timedelta(days=WINDOW_AHEAD_DAYS)
         window = {"timeMin": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "timeMax": end.strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -389,6 +446,10 @@ class CalendarSync:
             resp = await self.api.list_events(calendar_id, q)
             # Read the series rules before the write transaction opens
             await self._series_rules(calendar_id, resp.get("items") or [])
+            logger.debug(
+                "Calendar %s of account %s: page of %d event(s), more=%s", cal_ref(calendar_id), self.account_id,
+                len(resp.get("items") or []), bool(resp.get("nextPageToken")),
+            )
             async with AsyncSessionLocal() as db:
                 for event in resp.get("items") or []:
                     ext = str(event.get("id") or "")
@@ -425,6 +486,11 @@ class CalendarSync:
             for i in range(0, len(stale), 500):
                 await db.execute(delete(CalendarEvent).where(CalendarEvent.id.in_(stale[i:i + 500])))
             await db.commit()
+        if stale:
+            logger.info(
+                "Calendar %s of account %s: removed %d stored event(s) no longer in the window",
+                cal_ref(calendar_id), self.account_id, len(stale),
+            )
         return len(stale)
 
     async def _store(self, db, event: dict, calendar_id: str) -> None:

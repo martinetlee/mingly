@@ -48,3 +48,25 @@ export interface Features {
   /** Shield (scam detection). Off while its backend is retired. */
   shield: boolean
 }
+
+export interface DiagnosticsInfo {
+  developer_mode: boolean
+  log_dir: string
+  log_files: { name: string; bytes: number }[]
+}
+
+/** One heartbeat line per connector: state plus the connector's own liveness details. */
+export interface ConnectorDiagnostics {
+  account: string
+  state: string
+  error: string | null
+  last_stored_message_age: string | null
+  messages: number
+  [detail: string]: unknown
+}
+
+export interface DiagnosticsDump {
+  /** Every asyncio task with its await chain (also written to the log). */
+  tasks: string
+  connectors: ConnectorDiagnostics[]
+}

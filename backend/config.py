@@ -1,8 +1,11 @@
+import logging
 import json
 import os
 import sys
 from pathlib import Path
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -45,6 +48,7 @@ def _port_in_use(host: str, port: int) -> bool:
         with socket.create_connection((host, port), timeout=0.2):
             return True
     except OSError:
+        logger.debug("Port %s:%s is free (connect failed)", host, port)
         return False
 
 
@@ -56,6 +60,7 @@ def _is_mingly(host: str, port: int) -> bool:
         with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.5) as resp:
             return json.loads(resp.read()).get("app") == "mingly"
     except Exception:
+        logger.debug("No Mingly health answer on %s:%s", host, port, exc_info=True)
         return False
 
 
@@ -64,6 +69,7 @@ def _read_persisted_port() -> int:
         port = int(json.loads(_PORT_FILE.read_text())["port"])
         return port if 1024 <= port <= 65535 else 0
     except Exception:
+        logger.debug("No usable saved port file", exc_info=True)
         return 0
 
 
@@ -93,7 +99,7 @@ def _resolve_port(host: str) -> int:
 
         atomic_write_text(_PORT_FILE, json.dumps({"port": port}))
     except OSError:
-        pass
+        logger.warning("Could not save the chosen port %s", port, exc_info=True)
     return port
 
 

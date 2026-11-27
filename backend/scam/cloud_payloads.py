@@ -2,6 +2,7 @@
 resolution for v1, channel-neutral v2 payloads (hashed handles, opaque refs,
 per-channel content opt-in) and trace scrubbing."""
 
+import logging
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,6 +20,8 @@ from backend.scam.channel_ids import (
     telegram_peer_ids,
     telegram_user_ids,
 )
+
+logger = logging.getLogger(__name__)
 
 
 CONTENT_UPLOAD_PREF = "shield_cloud_upload_content"
@@ -110,6 +113,7 @@ def parse_trace(trace_json: Optional[str]) -> dict:
         data = json.loads(trace_json)
         return data if isinstance(data, dict) else {}
     except (ValueError, TypeError):
+        logger.debug("Unparseable scam trace JSON; treating as empty", exc_info=True)
         return {}
 
 
@@ -424,6 +428,7 @@ def json_list(raw: Optional[str]) -> list:
     try:
         data = json.loads(raw or "[]")
     except (ValueError, TypeError):
+        logger.debug("Unparseable JSON list; treating as empty", exc_info=True)
         return []
     return data if isinstance(data, list) else []
 
@@ -434,5 +439,6 @@ def json_obj(raw: Optional[str]) -> Optional[dict]:
     try:
         data = json.loads(raw)
     except (ValueError, TypeError):
+        logger.debug("Unparseable JSON object; treating as missing", exc_info=True)
         return None
     return data if isinstance(data, dict) else None

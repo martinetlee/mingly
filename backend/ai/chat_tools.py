@@ -485,6 +485,8 @@ async def execute_tool(name: str, args: dict, db: AsyncSession) -> str:
             lines = [f"- {_qname(c.title, str(c.id))} ({c.members_count} members)" for c in chats]
             return f"Chats with {op_label} {count} members:\n" + "\n".join(lines)
 
+        logger.warning("AI chat: unknown tool %s", name)
         return f"Unknown tool: {name}"
     except Exception as e:
+        logger.warning("AI chat tool %s failed: %s", name, type(e).__name__, exc_info=True)
         return f"Tool error: {e}"

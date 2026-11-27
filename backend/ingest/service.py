@@ -8,6 +8,7 @@ fans live messages out like Telegram's (``backend.ingest.fanout``).
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
@@ -167,6 +168,7 @@ async def ingest(
     catch-up, notifications); backfill only announces the conversation
     changed."""
     msgs = list(messages)
+    started = time.monotonic()
     async with AsyncSessionLocal() as db:
         identities = _Identities(db, channel)
         conv = await upsert_conversation(db, account_id, channel, conversation, identities)
@@ -183,6 +185,13 @@ async def ingest(
         created = await crud.get_messages_by_ids(db, result.created)
         conv = await crud.get_conversation(db, conv.id)
 
+    logger.debug(
+        "Ingest %s account=%s conversation=%s source=%s: %d message(s) -> %d created, %d updated, "
+        "%d unchanged; %d identit(ies) in %.0fms",
+        channel, account_id, result.conversation_id, source, len(msgs), len(result.created),
+        len(result.updated), len(msgs) - len(result.created) - len(result.updated), len(identities._ids),
+        (time.monotonic() - started) * 1000,
+    )
     if source == "realtime":
         for mid in result.created:
             await fanout.message_received(conv, created[mid])
@@ -196,11 +205,17 @@ async def delete_messages(account_id: int, conversation_external_id: str, messag
     async with AsyncSessionLocal() as db:
         conv = await crud.get_conversation_by_external(db, account_id, conversation_external_id)
         if conv is None:
+            logger.debug("Delete on account %s skipped: conversation not stored", account_id)
             return
         by_ext = await crud.message_ids_by_external(db, conv.id, message_external_ids)
         if not by_ext:
+            logger.debug("Delete in conversation %s skipped: no stored messages match", conv.id)
             return
         by_conv = await crud.delete_messages(db, by_ext.values())
+    logger.info(
+        "Deleted %d message(s) the channel removed (account %s, conversation(s) %s)",
+        sum(len(v) for v in by_conv.values()), account_id, sorted(by_conv),
+    )
     for conversation_id, message_ids in by_conv.items():
         await ws_manager.broadcast({
             "type": "messages_deleted", "conversation_id": conversation_id, "message_ids": message_ids,

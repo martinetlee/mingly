@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import logging
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,8 @@ import httpx
 
 from backend import secrets as vault
 from backend.config import API_PORT
+
+logger = logging.getLogger(__name__)
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -108,6 +111,7 @@ def client_account_ids() -> list[int]:
 
 
 def forget(account_id: int, *, keep_client: bool) -> None:
+    logger.info("Gmail account %s: credentials removed from vault (keep_client=%s)", account_id, keep_client)
     vault.delete_secret(vault_key(account_id, "refresh_token"))
     if not keep_client:
         vault.delete_secret(vault_key(account_id, "client_id"))
@@ -160,7 +164,9 @@ def start(flow_id: str, client_id: str, client_secret: str) -> PendingAuth:
     p = PendingAuth(flow_id, client_id, client_secret, verifier=secrets.token_urlsafe(64))
     _pending[p.state] = p
     while len(_pending) > MAX_PENDING:
-        _pending.pop(next(iter(_pending)))
+        evicted = _pending.pop(next(iter(_pending)))
+        logger.info("Gmail OAuth: evicted pending consent of flow %s (over %d)", evicted.flow_id, MAX_PENDING)
+    logger.info("Gmail OAuth: browser consent started for flow %s", flow_id)
     return p
 
 
@@ -176,7 +182,9 @@ def discard(p: PendingAuth) -> None:
 def _expire() -> None:
     now = time.monotonic()
     for state in [s for s, p in _pending.items() if now - p.created > PENDING_TTL]:
-        _pending.pop(state, None)
+        p = _pending.pop(state, None)
+        if p is not None:
+            logger.info("Gmail OAuth: consent of flow %s expired after %ds", p.flow_id, PENDING_TTL)
 
 
 async def complete(state: Optional[str], code: Optional[str], error: Optional[str]) -> Optional[PendingAuth]:
@@ -185,7 +193,12 @@ async def complete(state: Optional[str], code: Optional[str], error: Optional[st
     _expire()
     p = _pending.get(state or "")
     if p is None:
+        logger.info("Gmail OAuth: callback for an unknown or expired consent (has_code=%s)", bool(code))
         return None
+    logger.info(
+        "Gmail OAuth: callback for flow %s (has_code=%s, error=%s, already_exchanging=%s)",
+        p.flow_id, bool(code), error, p.exchange is not None,
+    )
     if p.exchange is None and not p.finished:
         p.exchange = asyncio.ensure_future(_answer(p, code, error))  # set before any await
     if p.exchange is not None:
@@ -198,6 +211,7 @@ async def _answer(p: PendingAuth, code: Optional[str], error: Optional[str]) -> 
     """Record the browser's answer on ``p``: tokens, or an error (never
     both from different callbacks; only the first callback runs this)."""
     if error or not code:
+        logger.warning("Gmail OAuth flow %s: browser returned error=%s (has_code=%s)", p.flow_id, error, bool(code))
         p.error = "Access was denied in the browser" if error == "access_denied" else f"Google sign-in failed ({error or 'no code'})"
         return
     try:
@@ -210,14 +224,20 @@ async def _answer(p: PendingAuth, code: Optional[str], error: Optional[str]) -> 
             "redirect_uri": redirect_uri(),
         })
     except OAuthError as e:
+        logger.warning("Gmail OAuth flow %s: code exchange refused (error=%s)", p.flow_id, e.code)
         p.error = str(e)
         return
     except Exception as e:  # never leave the consent unanswered (the dialog would poll forever)
+        logger.exception("Gmail OAuth flow %s: code exchange failed unexpectedly", p.flow_id)
         p.error = f"Google sign-in failed ({e!r})"
         return
     p.access_token = tokens["access_token"]
     p.refresh_token = tokens.get("refresh_token")
     p.expires_in = int(tokens.get("expires_in", 3600))
+    logger.info(
+        "Gmail OAuth flow %s: code exchanged (refresh_token=%s, expires_in=%s)",
+        p.flow_id, bool(p.refresh_token), p.expires_in,
+    )
     if not p.refresh_token:
         p.error = "Google did not return a refresh token; remove Mingly's access in your Google account and try again"
 
@@ -229,15 +249,20 @@ async def _token_request(data: dict) -> dict:
         async with http_client() as client:
             r = await client.post(TOKEN_URL, data=data)
     except httpx.HTTPError as e:
+        logger.warning("Google token endpoint (%s) unreachable: %s", data.get("grant_type"), type(e).__name__)
         raise OAuthUnreachable(f"Could not reach Google: {e}") from e
     try:
         body = r.json()
     except ValueError:
+        logger.debug("Google token endpoint returned non-JSON (HTTP %d)", r.status_code)
         body = {}
     if not isinstance(body, dict):
         body = {}
     if r.status_code != 200 or "access_token" not in body:
         code = body.get("error") if isinstance(body.get("error"), str) else None
+        logger.warning(
+            "Google token endpoint (%s) -> HTTP %d, error=%s", data.get("grant_type"), r.status_code, code,
+        )
         if r.status_code >= 500 or r.status_code == 429:
             raise OAuthUnreachable(f"Google's sign-in service is unavailable (HTTP {r.status_code})", code)
         err = body.get("error_description") or code or f"HTTP {r.status_code}"
@@ -248,6 +273,7 @@ async def _token_request(data: dict) -> dict:
 async def refresh(creds: Credentials) -> "tuple[str, int]":
     """A fresh access token and its lifetime (seconds)."""
     if not creds.refresh_token:
+        logger.info("Gmail token refresh skipped: no refresh token stored")
         raise OAuthError("Not signed in", "invalid_grant")
     body = await _token_request({
         "grant_type": "refresh_token",
@@ -262,6 +288,7 @@ async def revoke(token: str) -> None:
     """Best effort: tell Google to drop the grant."""
     try:
         async with http_client(timeout=10.0) as client:
-            await client.post(REVOKE_URL, data={"token": token})
+            r = await client.post(REVOKE_URL, data={"token": token})
+        logger.info("Gmail OAuth: revoke -> HTTP %d", r.status_code)
     except httpx.HTTPError:
-        pass
+        logger.warning("Gmail OAuth: revoke request failed (grant may stay active at Google)", exc_info=True)

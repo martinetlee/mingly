@@ -61,7 +61,7 @@ from backend.connectors.signal.envelopes import (
     split_message_key,
     utc,
 )
-from backend.connectors.signal.rpc import JsonRpcProcess, ProcessGone, RpcError
+from backend.connectors.signal.rpc import JsonRpcProcess, ProcessGone, RpcError, scrub_line
 from backend.db import crud
 from backend.db.database import AsyncSessionLocal
 from backend.db.models import Account, Conversation, Message, MessageAttachment
@@ -123,10 +123,18 @@ def _install_progress(st: install.InstallState) -> tuple[str, float]:
 
 def _kill(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is None:
+        logger.info("Killing signal-cli (pid %s)", proc.pid)
         try:
             proc.kill()
         except ProcessLookupError:
-            pass
+            logger.debug("signal-cli (pid %s) already gone", proc.pid)
+
+
+def _safe(text: Optional[str]) -> Optional[str]:
+    """An error / stderr text for the log: numbers and uuids masked."""
+    if text is None:
+        return None
+    return scrub_line(text) or "<redacted>"
 
 
 @dataclass
@@ -184,6 +192,13 @@ class SignalConnector(Connector):
         self._contacts: dict[str, _Contact] = {}  # by ACI and by number
         self._groups: dict[str, dict] = {}  # group id -> {"name", "members_count", "joined"}
         self._groups_looked_up: set[str] = set()  # unknown group ids already re-listed for
+        # Liveness for diagnostics() (monotonic timestamps; no content)
+        self._last_envelope_at: Optional[float] = None
+        self._envelopes_received = 0
+        self._envelopes_stored = 0
+        self._envelopes_failed = 0
+        self._restarts = 0
+        self._last_exit_code: Optional[int] = None
 
     # -- state -----------------------------------------------------------------
 
@@ -209,9 +224,39 @@ class SignalConnector(Connector):
     def status(self) -> ConnectorStatus:
         return ConnectorStatus(self._state, self._error)
 
+    def diagnostics(self) -> dict[str, Any]:
+        try:
+            now = time.monotonic()
+            rpc = self._rpc
+            return {
+                "signal_cli_pid": rpc.pid if rpc is not None else None,
+                "signal_cli_alive": rpc is not None and rpc.pid is not None and rpc.returncode is None,
+                "rpc_pending": rpc.pending_count if rpc is not None else None,
+                "rpc_calls": rpc.calls if rpc is not None else None,
+                "rpc_errors": rpc.call_errors if rpc is not None else None,
+                "last_notification_age_s": (
+                    round(now - rpc.last_notification_at, 1)
+                    if rpc is not None and rpc.last_notification_at is not None else None
+                ),
+                "last_envelope_age_s": round(now - self._last_envelope_at, 1) if self._last_envelope_at else None,
+                "envelopes_received": self._envelopes_received,
+                "envelopes_stored": self._envelopes_stored,
+                "envelopes_failed": self._envelopes_failed,
+                "queue_size": self._queue.qsize() if self._queue is not None else None,
+                "receive_task_running": self._supervisor is not None and not self._supervisor.done(),
+                "consumer_task_running": self._consumer is not None and not self._consumer.done(),
+                "restarts": self._restarts,
+                "last_exit_code": self._last_exit_code,
+                "open_flows": len(self._flows) + len(self._setup_flows),
+            }
+        except Exception as e:
+            return {"diagnostics_error": repr(e)}
+
     async def _set_state(self, state: str, error: Optional[str] = None) -> None:
         if (state, error) == (self._state, self._error):
             return
+        log = logger.info if state not in ("error", "unauthorized") else logger.warning
+        log("Signal %s state %s -> %s%s", self.account_key, self._state, state, f" ({_safe(error)})" if error else "")
         self._state, self._error = state, error
         await ws_manager.broadcast({
             "type": "connector_status", "channel": self.channel, "account_key": self.account_key,
@@ -236,10 +281,13 @@ class SignalConnector(Connector):
         """Start under the lifecycle lock; spawns nothing when a stop was
         requested after the start (``generation``) was."""
         if self._stop_generation != generation:
+            logger.debug("Signal %s start skipped: stop requested meanwhile", self.account_key)
             return False
         if self._supervisor is not None and not self._supervisor.done():
+            logger.debug("Signal %s already running", self.account_key)
             return True
         if self.account_id is None:
+            logger.debug("Signal provisional connector not started (no account)")
             return False
         async with AsyncSessionLocal() as db:
             account = await crud.get_account(db, self.account_id)
@@ -248,8 +296,10 @@ class SignalConnector(Connector):
                 if account is not None and account.self_identity_id else None
             )
         if self._stop_generation != generation:
+            logger.debug("Signal %s start skipped: stop requested meanwhile", self.account_key)
             return False
         if account is None or not account.external_id:
+            logger.info("Signal %s: account row missing or has no number", self.account_key)
             await self._set_state("unauthorized")
             return False
         self._number = account.external_id
@@ -261,8 +311,12 @@ class SignalConnector(Connector):
             return False
         linked = await cli.list_accounts(exe)
         if self._stop_generation != generation:
+            logger.debug("Signal %s start skipped: stop requested meanwhile", self.account_key)
             return False
+        if linked is None:
+            logger.info("Signal %s: could not list linked accounts; starting anyway", self.account_key)
         if linked is not None and self._number not in linked:
+            logger.warning("Signal %s: number not among signal-cli's %d linked account(s)", self.account_key, len(linked))
             await self._set_state("unauthorized", "This device is no longer linked. Link it again from Connections.")
             return False
         aci = cli.account_aci(self._number)
@@ -270,6 +324,7 @@ class SignalConnector(Connector):
             await self._learn_aci(aci)
         self.desktop_import = (await load_sync_state(self.account_id)).get("desktop_import")
         if self._stop_generation != generation:
+            logger.debug("Signal %s start skipped: stop requested meanwhile", self.account_key)
             return False
 
         self._stopping = False
@@ -277,6 +332,7 @@ class SignalConnector(Connector):
         await self._set_state("starting")
         self._consumer = spawn(self._consume(self._queue), name=f"signal_consume:{self.account_key}")
         self._supervisor = spawn(self._supervise(exe), name=f"signal_supervise:{self.account_key}")
+        logger.info("Signal %s started (aci known=%s)", self.account_key, bool(self._aci))
         return True
 
     async def stop(self) -> None:
@@ -285,6 +341,8 @@ class SignalConnector(Connector):
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
+        logger.info("Signal %s stopping", self.account_key)
+        t0 = time.monotonic()
         self._stopping = True
         rpc = self._rpc
         if rpc is not None:
@@ -301,8 +359,13 @@ class SignalConnector(Connector):
         self._supervisor = self._consumer = None
         self._rpc = None
         await self._set_state("stopped")
+        logger.info(
+            "Signal %s stopped in %.2fs (envelopes received=%d stored=%d failed=%d)", self.account_key,
+            time.monotonic() - t0, self._envelopes_received, self._envelopes_stored, self._envelopes_failed,
+        )
 
     async def _restart(self) -> None:
+        logger.info("Signal %s restarting", self.account_key)
         generation = self._stop_generation
         async with self._lifecycle():
             await self._stop_locked()
@@ -313,6 +376,8 @@ class SignalConnector(Connector):
         queue, consumer = self._queue, self._consumer
         if queue is None or consumer is None or consumer.done():
             return
+        if queue.qsize():
+            logger.info("Signal %s: draining %d queued envelope(s)", self.account_key, queue.qsize())
         try:
             await asyncio.wait_for(queue.join(), self.drain_timeout)
         except asyncio.TimeoutError:
@@ -325,11 +390,14 @@ class SignalConnector(Connector):
             assert self._number is not None
             rpc = JsonRpcProcess([exe, *cli.config_args(), "-a", self._number, "jsonRpc"], self._on_notification)
             started = loop.time()
+            received_before = self._envelopes_received
             try:
                 await rpc.start()
             except OSError as e:
+                logger.warning("Signal %s: could not spawn signal-cli", self.account_key, exc_info=True)
                 error = f"Could not start signal-cli: {e}"
             else:
+                logger.info("Signal %s: signal-cli jsonRpc up (pid %s)", self.account_key, rpc.pid)
                 self._rpc = rpc
                 up: Optional[asyncio.Task] = None
                 try:
@@ -337,21 +405,34 @@ class SignalConnector(Connector):
                     up = spawn(self._on_process_up(rpc), name=f"signal_directory:{self.account_key}")
                     code = await rpc.wait()
                 except asyncio.CancelledError:  # stop() came while the child was starting
+                    logger.info("Signal %s supervisor cancelled (pid %s)", self.account_key, rpc.pid)
                     if up is not None:
                         up.cancel()
                     await rpc.stop()
                     raise
                 up.cancel()
                 self._rpc = None
+                self._last_exit_code = code
                 error = rpc.last_error() or f"signal-cli exited with code {code}"
+                logger.info(
+                    "Signal %s: signal-cli (pid %s) exited %s after %.0fs; %d envelope(s) received, %d RPC call(s), "
+                    "%d RPC error(s)", self.account_key, rpc.pid, code, loop.time() - started,
+                    self._envelopes_received - received_before, rpc.calls, rpc.call_errors,
+                )
             if self._stopping:
+                logger.debug("Signal %s supervisor exits (stopping)", self.account_key)
                 return
             if _UNAUTHORIZED.search(error):
+                logger.warning("Signal %s: signal-cli reports the device unlinked/unregistered", self.account_key)
                 await self._set_state("unauthorized", error)
                 return
             if loop.time() - started >= self.healthy_after:
                 delay = self.backoff_initial
-            logger.warning("signal-cli for %s exited (%s); restarting in %.0fs", self.account_key, error, delay)
+            self._restarts += 1
+            logger.warning(
+                "signal-cli for %s exited (%s); restart #%d in %.0fs", self.account_key, _safe(error),
+                self._restarts, delay,
+            )
             await self._set_state("reconnecting", error)
             await asyncio.sleep(delay)
             delay = min(delay * 2, self.backoff_max)
@@ -360,19 +441,28 @@ class SignalConnector(Connector):
         try:
             await self._refresh_directory(rpc)
         except ProcessGone:
+            logger.info("Signal %s: signal-cli exited during the directory refresh", self.account_key)
             return
         except Exception:
             logger.warning("Signal contact/group refresh failed for %s", self.account_key, exc_info=True)
         if self._rpc is rpc:
             await self._set_state("ready")
+        else:
+            logger.debug("Signal %s: directory refreshed for a process no longer current", self.account_key)
 
     async def sync_now(self) -> None:
+        logger.debug("Signal %s: sync requested now (running=%s)", self.account_key, self._rpc is not None)
         if self._rpc is not None:
             await self._refresh_directory(self._rpc)
 
     async def _on_notification(self, method: str, params: dict) -> None:
         if method == "receive" and self._queue is not None:
+            self._last_envelope_at = time.monotonic()
+            self._envelopes_received += 1
             self._queue.put_nowait(params)
+            logger.debug("Signal %s: envelope queued (queue %d)", self.account_key, self._queue.qsize())
+        else:
+            logger.debug("Signal %s: notification %s ignored (queue=%s)", self.account_key, method, self._queue is not None)
 
     async def _consume(self, queue: asyncio.Queue) -> None:
         while True:
@@ -388,14 +478,19 @@ class SignalConnector(Connector):
         for delay in (*self.retry_delays, None):
             try:
                 await self.handle_receive(params)
+                self._envelopes_stored += 1
                 return
             except (OperationalError, asyncio.TimeoutError) as e:
                 if delay is None:
-                    logger.error("Signal envelope for %s dropped after retries: %r", self.account_key, e)
+                    self._envelopes_failed += 1
+                    logger.error("Signal envelope for %s dropped after retries: %s", self.account_key, type(e).__name__)
                     return
-                logger.warning("Signal envelope for %s failed (%r); retrying in %.1fs", self.account_key, e, delay)
+                logger.warning(
+                    "Signal envelope for %s failed (%s); retrying in %.1fs", self.account_key, type(e).__name__, delay,
+                )
                 await asyncio.sleep(delay)
             except Exception:
+                self._envelopes_failed += 1
                 logger.exception("Signal envelope handling failed for %s", self.account_key)
                 return
 
@@ -407,6 +502,7 @@ class SignalConnector(Connector):
         before anyone posts (like Telegram's dialogs). Direct conversations
         start with their first message. Titles of stored conversations follow
         the address book."""
+        t0 = time.monotonic()
         contacts = [c for c in (_contact_from(r) for r in (await rpc.call("listContacts") or [])
                                 if isinstance(r, dict)) if c]
         groups = await rpc.call("listGroups") or []
@@ -449,6 +545,11 @@ class SignalConnector(Connector):
                         .values(**values)
                     )
             await db.commit()
+        logger.info(
+            "Signal %s directory refreshed in %.2fs: %d contact(s), %d group(s) (%d joined), %d new group conversation(s)",
+            self.account_key, time.monotonic() - t0, len(contacts), len(self._groups),
+            sum(1 for g in self._groups.values() if g["joined"]), len(created),
+        )
         if created:
             await ws_manager.broadcast({"type": "conversations_synced", "conversation_ids": created})
 
@@ -482,6 +583,7 @@ class SignalConnector(Connector):
 
     async def _learn_aci(self, aci: str) -> None:
         """The account's ACI became known: key the self identity by it."""
+        logger.info("Signal %s: learned the account's ACI (had one before=%s)", self.account_key, bool(self._aci))
         self._aci = aci
         await self._record_self()
 
@@ -500,14 +602,23 @@ class SignalConnector(Connector):
 
     async def handle_receive(self, params: dict) -> None:
         if params.get("exception"):
-            logger.info("signal-cli could not decrypt a message: %s", params["exception"])
+            exc = params["exception"]
+            logger.info(
+                "signal-cli could not decrypt a message for %s: %s", self.account_key,
+                exc.get("type") if isinstance(exc, dict) else type(exc).__name__,
+            )
         envelope = params.get("envelope")
         if not isinstance(envelope, dict):
+            logger.debug("Signal %s: receive without an envelope; ignored", self.account_key)
             return
         if (envelope.get("syncMessage") and envelope.get("sourceUuid")
                 and envelope.get("sourceNumber") == self._number and envelope["sourceUuid"] != self._aci):
             await self._learn_aci(envelope["sourceUuid"])
-        for event in parse_envelope(envelope, Address(self._aci, self._number)):
+        events = parse_envelope(envelope, Address(self._aci, self._number))
+        logger.debug(
+            "Signal %s: envelope -> %s", self.account_key, [type(e).__name__ for e in events] or "no events",
+        )
+        for event in events:
             if isinstance(event, MessageEvent):
                 await self._on_message(event)
             elif isinstance(event, DeleteEvent):
@@ -526,6 +637,7 @@ class SignalConnector(Connector):
             rpc = self._rpc
             if ref.external_id not in self._groups and ref.external_id not in self._groups_looked_up and rpc:
                 self._groups_looked_up.add(ref.external_id)  # joined since start: list groups again, once
+                logger.info("Signal %s: message in an unknown group; listing groups again", self.account_key)
                 try:
                     self._set_groups(await rpc.call("listGroups") or [])
                 except (RpcError, asyncio.TimeoutError):  # the message is stored with a fallback title
@@ -571,6 +683,10 @@ class SignalConnector(Connector):
             meta=meta,
         )
         res = await ingest_service.ingest(self.account_id, self.channel, conv, [msg], source="realtime")
+        logger.debug(
+            "Signal %s: message stored in conversation %s (created=%s updated=%s, %d attachment(s), outgoing=%s)",
+            self.account_key, res.conversation_id, res.created, res.updated, len(ev.attachments), ev.is_outgoing,
+        )
         if res.updated:
             async with AsyncSessionLocal() as db:
                 updated = await crud.get_messages_by_ids(db, res.updated)
@@ -583,11 +699,13 @@ class SignalConnector(Connector):
         mine = self._is_self(reactor)
         reactor_key = self._self_key if mine else reactor.key
         if not reactor_key:
+            logger.debug("Signal %s: reaction without a reactor key; ignored", self.account_key)
             return
         async with AsyncSessionLocal() as db:
             conv = await crud.get_conversation_by_external(db, self.account_id, conv_external_id)
             msg = await crud.get_message_by_external(db, conv.id, target_external_id) if conv is not None else None
             if msg is None:
+                logger.debug("Signal %s: reaction to a message not stored; ignored", self.account_key)
                 return
             meta = json.loads(msg.meta_json) if msg.meta_json else {}
             by_reactor = dict(meta.get("signal_reactions") or {})
@@ -624,6 +742,10 @@ class SignalConnector(Connector):
             for m in changed:
                 m.delivery_state = ev.state
             await db.commit()
+            logger.debug(
+                "Signal %s: %s receipt for %d timestamp(s): %d stored, %d advanced", self.account_key, ev.state,
+                len(ev.timestamps), len(msgs), len(changed),
+            )
             for m in changed:
                 await db.refresh(m)
         for m in changed:
@@ -661,6 +783,11 @@ class SignalConnector(Connector):
                 reply_ext = quoted.external_id
         result = await rpc.call("send", params) or {}
         results = result.get("results") or []
+        logger.info(
+            "Signal %s: send to conversation %s (%s, %d file(s), reply=%s) -> %s", self.account_key, conversation.id,
+            conversation.kind, len(draft.files), reply_ext is not None,
+            sorted({str(r.get("type")) for r in results if isinstance(r, dict)}),
+        )
         if results and not any(r.get("type") == "SUCCESS" for r in results if isinstance(r, dict)):
             raise RuntimeError(f"Signal could not deliver the message ({results[0].get('type', 'failed')})")
         ts = int(result["timestamp"])
@@ -695,7 +822,7 @@ class SignalConnector(Connector):
             try:
                 await asyncio.to_thread(_copy_atomic, Path(f.path), Path(config.DATA_DIR) / rel)
             except OSError:
-                logger.warning("Could not keep sent Signal file %s", f.filename, exc_info=True)
+                logger.warning("Could not keep sent Signal file for attachment %s", att.id, exc_info=True)
                 continue
             async with AsyncSessionLocal() as db:
                 await crud.set_attachment_local_path(db, att.id, rel)
@@ -713,6 +840,7 @@ class SignalConnector(Connector):
         author, ts = split_message_key(message.external_id)
         params = self._target(conversation)
         params.update(emoji=emoji or previous, targetAuthor=author, targetTimestamp=ts, remove=emoji is None)
+        logger.info("Signal %s: reaction on message %s (remove=%s)", self.account_key, message.id, emoji is None)
         await rpc.call("sendReaction", params)
         await self._apply_reaction(conversation.external_id, message.external_id,
                                    Address(self._aci, self._number), emoji, emoji is None)
@@ -724,6 +852,7 @@ class SignalConnector(Connector):
         ``accounts.sync_state_json`` so a message is receipted once."""
         rpc = self._rpc
         if rpc is None:
+            logger.debug("Signal %s: mark_read skipped (not running)", self.account_key)
             return
         async with AsyncSessionLocal() as db:
             account = await crud.get_account(db, self.account_id)
@@ -741,11 +870,16 @@ class SignalConnector(Connector):
         for m in msgs:
             author, ts = split_message_key(m.external_id)
             by_sender.setdefault(author, []).append(ts)
+        logger.debug(
+            "Signal %s: read receipts for conversation %s: %d message(s), %d sender(s)", self.account_key,
+            conversation.id, len(msgs), len(by_sender),
+        )
         for author, stamps in by_sender.items():
             await rpc.call("sendReceipt", {"recipient": [author], "targetTimestamp": sorted(stamps), "type": "read"})
         async with AsyncSessionLocal() as db:
             account = await crud.get_account(db, self.account_id)
             if account is None:
+                logger.info("Signal %s: account gone while marking read", self.account_key)
                 return
             state = json.loads(account.sync_state_json) if account.sync_state_json else {}
             marks = state.setdefault("read_through", {})
@@ -763,14 +897,17 @@ class SignalConnector(Connector):
 
         ref = attachment.external_ref
         if not ref or Path(ref).name != ref or ref in (".", ".."):
+            logger.info("Signal attachment %s has no usable reference", attachment.id)
             raise MediaNotFound("This Signal attachment can't be downloaded")
         src = cli.attachments_dir() / ref
         if not src.is_file():
+            logger.info("Signal attachment %s is no longer in signal-cli's storage", attachment.id)
             raise MediaNotFound("The attachment is no longer in signal-cli's storage")
         rel = self._media_rel(conversation.id, attachment.id, extension_for(attachment.filename, attachment.mime_type))
         await asyncio.to_thread(_copy_atomic, src, Path(config.DATA_DIR) / rel)
         async with AsyncSessionLocal() as db:
             await crud.set_attachment_local_path(db, attachment.id, rel)
+        logger.debug("Signal attachment %s copied to media", attachment.id)
         return rel
 
     # -- sign-in (device linking) ------------------------------------------------------
@@ -788,6 +925,7 @@ class SignalConnector(Connector):
     def _drop_flow(self, flow_id: str) -> None:
         flow = self._flows.pop(flow_id, None)
         if flow is not None:
+            logger.info("Signal link flow %s dropped (pid %s)", flow_id, flow.proc.pid)
             _kill(flow.proc)
             if flow.watchdog is not None:
                 flow.watchdog.cancel()
@@ -795,12 +933,18 @@ class SignalConnector(Connector):
     async def abandon_flow(self, flow_id: str, *, stop: bool = False) -> None:
         self._drop_flow(flow_id)
         phase = self._setup_flows.pop(flow_id, None)
+        logger.info("Signal flow %s abandoned (phase=%s, stop=%s)", flow_id, phase, stop)
         if stop and phase == "installing":
             install.cancel()
         if stop and phase == "desktop_importing":
             desktop_import.cancel()
 
     async def close_flows(self) -> None:
+        if self._flows or self._setup_flows:
+            logger.info(
+                "Signal %s: closing %d link flow(s), %d setup flow(s)", self.account_key, len(self._flows),
+                len(self._setup_flows),
+            )
         for flow_id in list(self._flows):
             self._drop_flow(flow_id)
         self._setup_flows.clear()
@@ -812,6 +956,7 @@ class SignalConnector(Connector):
         try:
             await asyncio.wait_for(asyncio.shield(flow.proc.wait()), max(remaining, 0.0))
         except asyncio.TimeoutError:
+            logger.info("Signal link code expired after %ds (pid %s)", LINK_TIMEOUT, flow.proc.pid)
             flow.expired = True
             _kill(flow.proc)
 
@@ -819,11 +964,14 @@ class SignalConnector(Connector):
 
     def _setup_step(self, flow_id: str, missing: cli.SignalCliMissing) -> AuthStep:
         self._setup_flows[flow_id] = "repair" if missing.broken else "setup"
+        logger.info("Signal flow %s: signal-cli %s; offering setup", flow_id, "broken" if missing.broken else "missing")
         while len(self._setup_flows) > MAX_OPEN_FLOWS:
-            self._setup_flows.popitem(last=False)
+            evicted, _ = self._setup_flows.popitem(last=False)
+            logger.info("Signal setup flow %s evicted (over %d)", evicted, MAX_OPEN_FLOWS)
         try:
             size_mb = round(install.download_size() / 1_000_000)
         except install.InstallError as e:
+            logger.warning("Signal flow %s: setup unavailable on this Mac (%s)", flow_id, e)
             return self._error_step(flow_id, str(e))
         intro = (
             f"{missing} " if missing.broken else ""
@@ -867,16 +1015,22 @@ class SignalConnector(Connector):
         phase = self._setup_flows[flow_id]
         st = install.state()
         if not st.running and (phase == "repair" or (phase == "setup" and install.installed() is None)):
+            logger.info("Signal flow %s: starting signal-cli setup (%s)", flow_id, phase)
             st = install.start()
         if st.running:
             return self._install_step(flow_id)
         self._setup_flows.pop(flow_id, None)
+        logger.info("Signal flow %s: setup phase over (status=%s)", flow_id, st.status)
         if st.status == "error":
             return self._error_step(flow_id, f"Setting up Signal support failed: {st.error}", title="Signal setup failed")
         return await self._begin_link(flow_id)
 
     async def begin_auth(self, params: dict[str, Any]) -> AuthStep:
         flow_id = secrets.token_urlsafe(12)
+        logger.info(
+            "Signal sign-in flow %s begun for %s (desktop_import=%s, setup running=%s)", flow_id, self.account_key,
+            bool(params.get("desktop_import")), install.state().running,
+        )
         if params.get("desktop_import"):
             if desktop_import.state().running:
                 return self._desktop_progress_step(flow_id)
@@ -897,7 +1051,9 @@ class SignalConnector(Connector):
                 env=cli.child_env(),
             )
         except OSError as e:
+            logger.warning("Signal flow %s: could not spawn signal-cli link", flow_id, exc_info=True)
             return self._error_step(flow_id, f"Could not start signal-cli: {e}")
+        logger.info("Signal flow %s: signal-cli link spawned (pid %s)", flow_id, proc.pid)
         flow = _LinkFlow(proc, time.monotonic())
         got_uri = asyncio.Event()
 
@@ -926,10 +1082,15 @@ class SignalConnector(Connector):
                 proc.kill()
             await asyncio.gather(*flow.readers, return_exceptions=True)
             detail = next((ln for ln in reversed(flow.stderr) if ln.strip()), None) or "no link code received"
+            logger.warning(
+                "Signal flow %s: no link URI (pid %s exit %s): %s", flow_id, proc.pid, proc.returncode, _safe(detail),
+            )
             return self._error_step(flow_id, f"signal-cli could not start linking: {detail}")
+        logger.info("Signal flow %s: link code ready after %.1fs", flow_id, time.monotonic() - flow.started)
         self._flows[flow_id] = flow
         flow.watchdog = spawn(self._expire_link(flow), name="signal_link_watchdog")
         while len(self._flows) > MAX_OPEN_FLOWS:
+            logger.info("Signal: evicting oldest link flow (over %d)", MAX_OPEN_FLOWS)
             self._drop_flow(next(iter(self._flows)))
         return self._qr_step(flow_id, flow)
 
@@ -940,8 +1101,10 @@ class SignalConnector(Connector):
             return await self._continue_setup(flow_id)
         flow = self._flows.get(flow_id)
         if flow is None:
+            logger.info("Signal sign-in flow %s unknown/expired", flow_id)
             raise AuthFlowError("Unknown or expired sign-in flow")
         if flow.expired:
+            logger.info("Signal flow %s: link code expired", flow_id)
             self._drop_flow(flow_id)
             return self._error_step(flow_id, "The link code expired. Start again to get a new one.")
         if flow.proc.returncode is None:
@@ -949,13 +1112,16 @@ class SignalConnector(Connector):
                 await asyncio.wait_for(asyncio.shield(flow.proc.wait()), POLL_WAIT)
             except asyncio.TimeoutError:
                 if time.monotonic() - flow.started > LINK_TIMEOUT:
+                    logger.info("Signal flow %s: link timed out", flow_id)
                     self._drop_flow(flow_id)
                     return self._error_step(flow_id, "The link code expired. Start again to get a new one.")
                 return self._qr_step(flow_id, flow)
         self._flows.pop(flow_id, None)
         await asyncio.gather(*flow.readers, return_exceptions=True)
+        logger.info("Signal flow %s: signal-cli link exited %s", flow_id, flow.proc.returncode)
         if flow.proc.returncode != 0:
             detail = next((ln for ln in reversed(flow.stderr) if ln.strip()), None) or f"exit code {flow.proc.returncode}"
+            logger.warning("Signal flow %s: linking failed: %s", flow_id, _safe(detail))
             return self._error_step(flow_id, f"Linking failed: {detail}")
         number = None
         for line in flow.stdout:
@@ -963,8 +1129,10 @@ class SignalConnector(Connector):
             if m:
                 number = m.group(1)
         if number is None:
+            logger.info("Signal flow %s: link output named no number; asking signal-cli", flow_id)
             number = await self._newly_linked_number()
         if number is None:
+            logger.warning("Signal flow %s: linked but the number could not be determined", flow_id)
             return self._error_step(flow_id, "Linked, but signal-cli did not report the phone number.")
         return await self._finish_link(flow_id, number)
 
@@ -985,6 +1153,7 @@ class SignalConnector(Connector):
                 select(Account).where(Account.channel == self.channel, Account.external_id == number)
             )).scalar_one_or_none()
             if existing is not None and existing.id != self.account_id:
+                logger.info("Signal flow %s: number already connected as account %s", flow_id, existing.id)
                 return self._error_step(flow_id, f"{number} is already connected.")
             if self.account_id is None:
                 account = Account(channel=self.channel, external_id=number, label=number)
@@ -994,6 +1163,10 @@ class SignalConnector(Connector):
         self._number = number
         self._aci = cli.account_aci(number)
         await self._record_self()
+        logger.info(
+            "Signal flow %s: linked account %s (re-link=%s, aci known=%s)", flow_id, self.account_id, was_registered,
+            bool(self._aci),
+        )
         if was_registered:  # re-linked an account the manager already runs
             spawn(self._restart(), name=f"signal_restart:{self.account_key}")
         if desktop.detect() is not None:
@@ -1043,10 +1216,12 @@ class SignalConnector(Connector):
     async def _continue_desktop_import(self, flow_id: str) -> AuthStep:
         st = desktop_import.state()
         if self._setup_flows.get(flow_id) == "desktop_offer" and not st.running:
+            logger.info("Signal flow %s: starting the Signal Desktop import for %s", flow_id, self.account_key)
             st = desktop_import.start(self)
         if st.running:
             return self._desktop_progress_step(flow_id)
         self._setup_flows.pop(flow_id, None)
+        logger.info("Signal flow %s: desktop import over (status=%s)", flow_id, st.status)
         if st.status == "error":
             return self._error_step(flow_id, st.error or "The import failed", title="Signal Desktop import failed")
         if st.status == "cancelled":
@@ -1061,6 +1236,7 @@ class SignalConnector(Connector):
 
     async def logout(self) -> None:
         """Stop, unlink this device and delete its local Signal data."""
+        logger.info("Signal %s signing out (unregister + delete local data)", self.account_key)
         await self.stop()
         exe = cli.find_signal_cli()
         if exe and self._number:
@@ -1069,7 +1245,12 @@ class SignalConnector(Connector):
                 try:
                     res = await cli.run(exe, *base, *args)
                     if res.returncode != 0:
-                        logger.warning("signal-cli %s failed: %s", args[0], res.stderr.strip()[-300:])
+                        logger.warning(
+                            "signal-cli %s failed (exit %s): %s", args[0], res.returncode,
+                            _safe(res.stderr.strip()[-300:]),
+                        )
+                    else:
+                        logger.info("signal-cli %s ok for %s", args[0], self.account_key)
                 except (OSError, asyncio.TimeoutError):
                     logger.warning("signal-cli %s failed", args[0], exc_info=True)
         await self._set_state("unauthorized")

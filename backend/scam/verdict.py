@@ -110,6 +110,7 @@ def _scan_snapshot(m: Message) -> dict:
         try:
             trace = json.loads(m.scam_trace_json)
         except (ValueError, TypeError):
+            logger.debug("Message %s: unparseable scam trace", m.id, exc_info=True)
             trace = None
     return {
         "conversation_id": m.conversation_id,

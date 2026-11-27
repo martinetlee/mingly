@@ -5,6 +5,7 @@ model's context budget. The backend persists both sides of each turn."""
 
 import json
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -148,9 +149,11 @@ async def run_agent(history: list[ChatMessage], ai_conversation_id: Optional[int
       3. otherwise emit the final text (chunked), persist the turn, yield done.
     LLM failures end the stream with a typed ``error`` event.
     """
+    started = time.monotonic()
     try:
         provider = get_provider("intelligence")
     except LLMUnavailable as exc:
+        logger.info("AI chat skipped ai_conversation_id=%s: %s", ai_conversation_id, error_kind(exc))
         yield sse("error", {"message": error_message(exc), "kind": error_kind(exc)})
         return
 
@@ -166,14 +169,20 @@ async def run_agent(history: list[ChatMessage], ai_conversation_id: Optional[int
     turn_start = len(messages) - 1
     trace: list[str] = []
     final_content: Optional[str] = None
+    rounds = 0
+    logger.info("AI chat turn started ai_conversation_id=%s history=%d instance=%s tools=%s",
+                ai_conversation_id, len(history), provider.instance_name, tools is not None)
 
     for _ in range(MAX_TOOL_ROUNDS):
+        rounds += 1
         messages, turn_start = _fit_to_budget(messages, turn_start, budget)
         try:
             resp = await provider.complete(
                 messages, max_tokens=AGENT_MAX_TOKENS, temperature=0.3, tools=tools,
             )
         except LLMError as exc:
+            logger.warning("AI chat turn failed ai_conversation_id=%s round=%d kind=%s ms=%d",
+                           ai_conversation_id, rounds, error_kind(exc), (time.monotonic() - started) * 1000)
             yield sse("error", {"message": error_message(exc), "kind": error_kind(exc)})
             return
 
@@ -201,8 +210,11 @@ async def run_agent(history: list[ChatMessage], ai_conversation_id: Optional[int
             # Fresh short-lived session per tool call: holding one session
             # across the multi-round LLM loop would keep a SQLite read
             # transaction open for minutes, blocking every writer.
+            t_tool = time.monotonic()
             async with AsyncSessionLocal() as tool_db:
                 result = await execute_tool(tc.name, tc.arguments or {}, tool_db)
+            logger.debug("AI chat tool %s round=%d result_chars=%d ms=%d", tc.name, rounds, len(result),
+                         (time.monotonic() - t_tool) * 1000)
             if len(result) > TOOL_RESULT_CHARS:
                 result = result[:TOOL_RESULT_CHARS] + "\n…(truncated)"
             # A single result may use at most a third of the prompt budget.
@@ -211,11 +223,13 @@ async def run_agent(history: list[ChatMessage], ai_conversation_id: Optional[int
             try:
                 args_str = json.dumps(tc.arguments, ensure_ascii=False)[:150]
             except Exception:
+                logger.debug("AI chat tool %s: arguments not JSON-serializable", tc.name, exc_info=True)
                 args_str = "{}"
             trace.append(f"{tc.name}({args_str}) → {result[:300]}")
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id))
 
     if final_content is None:
+        logger.info("AI chat hit the %d tool-round cap ai_conversation_id=%s", MAX_TOOL_ROUNDS, ai_conversation_id)
         # Hit the per-message tool-round cap — end gracefully so the turn is
         # displayed and persisted rather than vanishing behind a bare error.
         final_content = (
@@ -230,6 +244,9 @@ async def run_agent(history: list[ChatMessage], ai_conversation_id: Optional[int
         assistant_id = await _persist_turn(ai_conversation_id, trace, final_content)
     except Exception:
         logger.warning("Failed to persist assistant turn", exc_info=True)
+    logger.info("AI chat turn finished ai_conversation_id=%s rounds=%d tool_calls=%d persisted=%s ms=%d",
+                ai_conversation_id, rounds, len(trace), assistant_id is not None,
+                (time.monotonic() - started) * 1000)
     yield sse("done", {
         "ai_conversation_id": ai_conversation_id,
         "user_message_id": user_message_id,

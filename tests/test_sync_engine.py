@@ -480,9 +480,9 @@ async def test_runtime_registers_handlers_once_and_stops_cleanly(db_engine):
          patch.object(rt, "_periodic_dialog_sync", noop):
         results = await asyncio.gather(rt.ensure_started(), rt.ensure_started(), rt.ensure_started())
         assert results == [True, True, True]
-        assert len(client.handlers) == 5  # one set, not three
+        assert len(client.handlers) == 6  # one set (5 + liveness Raw), not three
         assert await rt.ensure_started() is True
-        assert len(client.handlers) == 5
+        assert len(client.handlers) == 6
         await rt.stop()
     assert client.handlers == [] and rt.state == "stopped" and not rt.running
 

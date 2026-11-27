@@ -7,9 +7,13 @@ sync, per-message scans, media downloads).
 """
 
 import asyncio
+import logging
+import time
 from typing import Any, Awaitable, Callable, Optional
 
 from backend.tasks import spawn
+
+logger = logging.getLogger(__name__)
 
 _running: dict[str, asyncio.Task] = {}
 
@@ -26,10 +30,20 @@ def run_single(key: str, factory: Callable[[], Awaitable[Any]]) -> tuple[asyncio
     """Return (task, started). ``started`` is False if a run was already in flight."""
     existing = get_running(key)
     if existing is not None:
+        logger.debug("Job %s already running; joining it", key)
         return existing, False
     task = spawn(factory(), name=f"job:{key}")
     _running[key] = task
-    task.add_done_callback(lambda t: _running.pop(key, None) if _running.get(key) is t else None)
+    started = time.monotonic()
+    logger.debug("Job %s started (%d running)", key, len(_running))
+
+    def _finished(t: asyncio.Task) -> None:
+        if _running.get(key) is t:
+            _running.pop(key, None)
+        outcome = "cancelled" if t.cancelled() else ("failed" if t.exception() is not None else "ok")
+        logger.debug("Job %s finished: %s in %.0fms", key, outcome, (time.monotonic() - started) * 1000)
+
+    task.add_done_callback(_finished)
     return task, True
 
 

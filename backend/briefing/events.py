@@ -89,6 +89,7 @@ class EventJob:
                 self.cancel_when_orphaned and self._subscribers == 0
                 and not self.finished and self.task is not None
             ):
+                logger.info("Job %s (%s) cancelled: last subscriber left", self.key, self.id)
                 self.task.cancel()
 
     async def sse(self, attached: bool = False, extra: Optional[dict] = None) -> AsyncIterator[str]:
@@ -126,6 +127,7 @@ def start_event_job(
     ``error`` event; cancellation becomes ``cancelled``."""
     existing = get_event_job(key)
     if existing is not None:
+        logger.debug("Job %s (%s) joined: already running", key, existing.id)
         return existing, False
 
     job = EventJob(key, kind, meta, cancel_when_orphaned)
@@ -133,13 +135,16 @@ def start_event_job(
     async def runner():
         try:
             job.result = await body(job)
+            logger.debug("Job %s (%s) finished in %.1fs events=%d", key, job.id,
+                         time.time() - job.started_at, len(job.events))
             return job.result
         except asyncio.CancelledError:
+            logger.info("Job %s (%s) cancelled after %.1fs", key, job.id, time.time() - job.started_at)
             job.emit("cancelled", {**job.progress})
             raise
         except LLMUnavailable as exc:
             # Expected state (no model configured), not a crash.
-            logger.info("Job %s skipped: %s", key, exc)
+            logger.info("Job %s skipped: %s", key, type(exc).__name__)
             job.emit("error", error_payload(exc))
             return None
         except Exception as exc:
@@ -154,4 +159,5 @@ def start_event_job(
         raise RuntimeError(f"job {key} is already running")
     job.task = task
     _event_jobs[key] = job
+    logger.debug("Job %s (%s) started kind=%s meta=%s", key, job.id, kind, job.meta)
     return job, True

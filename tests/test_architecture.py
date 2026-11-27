@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent / "backend"
 LAYERS = [
     # Configuration, process plumbing, secrets, preferences, sessions.
     ("core", {"config", "errors", "fsutil", "aio", "tasks", "jobs", "features", "validators",
-              "serialization", "instance", "prefs", "secrets", "secret_prefs", "sessions", "media_paths"}),
+              "serialization", "instance", "prefs", "secrets", "secret_prefs", "sessions", "media_paths", "logs"}),
     # SQLAlchemy models, sessions, crud queries, migrations.
     ("data", {"db"}),
     # Building blocks every higher layer shares: JSON shapes, the WebSocket
@@ -32,7 +32,7 @@ LAYERS = [
     ("channels", {"connectors", "telegram"}),
     # Features built on the channels and the LLM.
     ("features", {"briefing", "briefing_scheduler", "catchup_summary_scheduler", "scam", "ai",
-                  "org_context", "user_orgs"}),
+                  "org_context", "user_orgs", "diagnostics"}),
     # HTTP / WebSocket / MCP surface and the composition root.
     ("api", {"api", "wiring"}),
     ("entry", {"main"}),

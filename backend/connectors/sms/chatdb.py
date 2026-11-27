@@ -14,6 +14,7 @@ Everything here is synchronous; the connector runs it in a worker thread.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import time
@@ -24,6 +25,8 @@ from typing import Any, Callable, Iterable, Optional, TypeVar
 from urllib.parse import quote
 
 from backend.connectors.sms.typedstream import decode_attributed_body
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -135,12 +138,15 @@ def _retry(fn: Callable[[], T]) -> T:
             if not _is_busy(e):
                 raise
             if attempt == BUSY_RETRIES:
+                logger.warning("chat.db stayed locked after %d retries", BUSY_RETRIES)
                 raise ChatDbUnavailable("busy", "Messages' database stayed locked; will try again.") from e
+            logger.debug("chat.db busy (attempt %d); retrying", attempt + 1)
             time.sleep(0.2 * 2 ** attempt)
     raise AssertionError("unreachable")
 
 
 def _denied(path: Path) -> ChatDbUnavailable:
+    logger.warning("chat.db read denied (Full Disk Access missing or revoked)")
     return ChatDbUnavailable(
         "denied", f"Mingly isn't allowed to read {path} (Full Disk Access is required).",
     )
@@ -152,6 +158,7 @@ def _parent_denied(path: Path) -> bool:
     except PermissionError:
         return True
     except OSError:
+        logger.debug("Listing chat.db's folder failed", exc_info=True)
         return False
     return False
 
@@ -164,14 +171,17 @@ def connect(path: Path) -> sqlite3.Connection:
     except FileNotFoundError:
         if _parent_denied(path):
             raise _denied(path)
+        logger.info("chat.db not found (Messages never signed in on this Mac?)")
         raise ChatDbUnavailable(
             "missing", f"No Messages database at {path}. Sign in to Messages on this Mac first.",
         )
     except PermissionError:
         raise _denied(path)
     except OSError as e:
+        logger.warning("chat.db could not be opened", exc_info=True)
         raise ChatDbUnavailable("error", f"Could not open {path}: {e}")
     if not header.startswith(b"SQLite format 3"):
+        logger.warning("chat.db is not an SQLite file")
         raise ChatDbUnavailable("invalid", f"{path} is not a Messages database.")
     conn = sqlite3.connect(
         f"file:{quote(str(path))}?mode=ro", uri=True, timeout=BUSY_TIMEOUT, check_same_thread=False,
@@ -193,7 +203,9 @@ def _unavailable(path: Path, e: sqlite3.DatabaseError) -> ChatDbUnavailable:
     if any(d in text for d in _DENIED):
         return _denied(path)
     if "no such table" in text or "not a database" in text:
+        logger.warning("chat.db is not a Messages database (%s)", type(e).__name__)
         return ChatDbUnavailable("invalid", f"{path} is not a Messages database.")
+    logger.warning("chat.db read failed: %s", e)
     return ChatDbUnavailable("error", f"Could not read {path}: {e}")
 
 

@@ -51,6 +51,7 @@ def get_idle_timeout_minutes() -> int:
     try:
         value = int(raw)
     except (TypeError, ValueError):
+        logger.warning("Invalid session_idle_timeout_minutes pref; using %d", DEFAULT_IDLE_TIMEOUT_MINUTES)
         return DEFAULT_IDLE_TIMEOUT_MINUTES
     return max(0, value)
 
@@ -65,6 +66,8 @@ def _prune(now: float) -> bool:
     stale = [t for t, seen in _sessions.items() if _expired(seen, now, timeout_s)]
     for t in stale:
         _sessions.pop(t, None)
+    if stale:
+        logger.info("Expired %d idle session(s); %d active", len(stale), len(_sessions))
     return bool(stale)
 
 
@@ -96,6 +99,7 @@ def generate_session_token() -> str:
         _sessions.pop(oldest, None)
         evicted = True
     _latest_token = token
+    logger.info("Session issued (%d active%s)", len(_sessions), ", evicted the oldest" if evicted else "")
     if pruned or evicted:
         _notify_revoked()
     return token
@@ -109,6 +113,7 @@ def is_valid_session_token(token: Optional[str], touch: bool = False) -> bool:
     now = time.monotonic()
     if _expired(_sessions[match], now, get_idle_timeout_minutes() * 60):
         _sessions.pop(match, None)
+        logger.info("Session expired after idle timeout (%d active)", len(_sessions))
         return False
     if touch:
         _sessions[match] = now
@@ -134,10 +139,11 @@ def active_session_count() -> int:
 def clear_session_token() -> None:
     """Revoke every session (vault lock/reset); revocation listeners run."""
     global _latest_token
-    had_sessions = bool(_sessions)
+    had_sessions = len(_sessions)
     _sessions.clear()
     _latest_token = None
     if had_sessions:
+        logger.info("Revoked all %d session(s)", had_sessions)
         _notify_revoked()
 
 
@@ -146,12 +152,16 @@ def revoke(token: Optional[str] = None) -> None:
     this does not run the listeners: the async caller closes sockets itself."""
     global _latest_token
     if token is None:
+        logger.info("Revoked all %d session(s)", len(_sessions))
         _sessions.clear()
         _latest_token = None
         return
     match = _lookup(token)
+    if match is None:
+        logger.debug("Revoke: session already gone")
     if match is not None:
         _sessions.pop(match, None)
+        logger.info("Revoked one session (%d active)", len(_sessions))
         if match == _latest_token:
             _latest_token = None
 

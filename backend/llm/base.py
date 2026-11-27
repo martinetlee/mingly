@@ -1,10 +1,14 @@
 import asyncio
+import logging
+import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -104,8 +108,63 @@ class BaseLLMProvider(ABC):
             try:
                 await self._http_client.aclose()
             except Exception:
-                pass
+                logger.debug("LLM %s: closing HTTP client failed", self.provider_name, exc_info=True)
         self._http_client = None
+
+    # ── Call logging (ids, counts, timings only — never prompt or response text) ──
+
+    def _log_call_failed(self, op: str, started: float, exc: BaseException) -> None:
+        logger.warning(
+            "LLM %s failed provider=%s instance=%s model=%s ms=%d error=%s status=%s",
+            op, self.provider_name, getattr(self, "instance_name", ""), self.model,
+            (time.monotonic() - started) * 1000, type(exc).__name__, getattr(exc, "status_code", None),
+        )
+
+    async def _logged_complete(
+        self, call: "Awaitable[CompletionResponse]", n_messages: int, n_tools: int,
+    ) -> "CompletionResponse":
+        """Await a provider's completion, logging provider/model/duration/token counts."""
+        started = time.monotonic()
+        try:
+            resp = await call
+        except Exception as exc:
+            self._log_call_failed("complete", started, exc)
+            raise
+        logger.debug(
+            "LLM complete ok provider=%s instance=%s model=%s ms=%d messages=%d tools=%d "
+            "in_tokens=%s out_tokens=%s tool_calls=%d",
+            self.provider_name, getattr(self, "instance_name", ""), self.model,
+            (time.monotonic() - started) * 1000, n_messages, n_tools,
+            resp.input_tokens, resp.output_tokens, len(resp.tool_calls or []),
+        )
+        return resp
+
+    async def _logged_stream(
+        self, agen: "AsyncIterator[StreamDelta]", n_messages: int,
+    ) -> "AsyncIterator[StreamDelta]":
+        """Re-yield a provider's stream, logging duration and chunk count.
+        The inner generator is closed explicitly so early exits release the
+        HTTP stream exactly as before."""
+        started = time.monotonic()
+        chunks = 0
+        finished = False
+        try:
+            async for delta in agen:
+                chunks += 1
+                yield delta
+            finished = True
+        except Exception as exc:
+            self._log_call_failed("stream", started, exc)
+            raise
+        finally:
+            aclose = getattr(agen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+            logger.debug(
+                "LLM stream %s provider=%s instance=%s model=%s ms=%d messages=%d chunks=%d",
+                "done" if finished else "ended early", self.provider_name, getattr(self, "instance_name", ""),
+                self.model, (time.monotonic() - started) * 1000, n_messages, chunks,
+            )
 
     def _raise_transport(self, exc: Exception) -> None:
         """Map an httpx transport exception to the typed LLM errors."""
@@ -149,4 +208,6 @@ class BaseLLMProvider(ABC):
             )
             return True
         except Exception:
+            logger.debug("LLM health check failed provider=%s instance=%s", self.provider_name,
+                         getattr(self, "instance_name", ""), exc_info=True)
             return False

@@ -109,6 +109,18 @@ def invalidate_cache() -> None:
         _cache = _cache_sig = None
 
 
+# ── Developer mode ───────────────────────────────────────────────────────────
+
+def get_developer_mode() -> bool:
+    """Verbose logs + diagnostics (backend.logs, backend.diagnostics). On
+    unless the user turned it off."""
+    return bool(get_pref("developer_mode", True))
+
+
+def set_developer_mode_pref(enabled: bool) -> None:
+    update_prefs(lambda p: p.__setitem__("developer_mode", bool(enabled)))
+
+
 # ── Notification preference ──────────────────────────────────────────────────
 
 NOTIF_PREFS = ("all", "tracked", "off")

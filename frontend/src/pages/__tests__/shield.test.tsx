@@ -55,6 +55,7 @@ vi.mock('../../api/client', () => {
     submitFeedback: vi.fn(),
     getScamPipeline: vi.fn(),
     reloadScamPipeline: vi.fn(),
+    getDeveloperMode: vi.fn(async () => ({ enabled: false })),
   }
 })
 

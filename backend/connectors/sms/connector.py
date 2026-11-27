@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shutil
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -93,6 +94,7 @@ def backfill_days() -> int:
     try:
         days = int(get_pref("sms_backfill_days", DEFAULT_BACKFILL_DAYS))
     except (TypeError, ValueError):
+        logger.warning("Pref sms_backfill_days is not a number; using %d", DEFAULT_BACKFILL_DAYS)
         days = DEFAULT_BACKFILL_DAYS
     return max(1, min(days, 3650))
 
@@ -301,6 +303,13 @@ class SmsConnector(Connector):
         self._task: Optional[asyncio.Task] = None
         self._wake: Optional[asyncio.Event] = None
         self._me = self_identity()
+        # Liveness for diagnostics() (monotonic timestamps; no content)
+        self._last_poll_at: Optional[float] = None
+        self._last_poll_ok: Optional[bool] = None
+        self._last_error_kind: Optional[str] = None
+        self._last_rowid: Optional[int] = None
+        self._consecutive_failures = 0
+        self._last_new_rows_at: Optional[float] = None
 
     @property
     def account_key(self) -> str:
@@ -335,9 +344,30 @@ class SmsConnector(Connector):
         no older history to page in (HISTORY_BACKFILL is the account's)."""
         return self.capabilities - {Capability.HISTORY_BACKFILL}
 
+    def diagnostics(self) -> dict[str, Any]:
+        try:
+            now = time.monotonic()
+            return {
+                "last_poll_age_s": round(now - self._last_poll_at, 1) if self._last_poll_at is not None else None,
+                "last_poll_ok": self._last_poll_ok,
+                "last_error_kind": self._last_error_kind,
+                "last_rowid": self._last_rowid,
+                "last_new_rows_age_s": (
+                    round(now - self._last_new_rows_at, 1) if self._last_new_rows_at is not None else None
+                ),
+                "poll_task_running": self._task is not None and not self._task.done(),
+                "consecutive_failures": self._consecutive_failures,
+            }
+        except Exception as e:
+            return {"diagnostics_error": repr(e)}
+
     async def _set_state(self, state: str, error: Optional[str] = None) -> None:
         if (state, error) == (self._state, self._error):
             return
+        log = logger.info if state not in ("error", "unauthorized") else logger.warning
+        # FDA_HELP is long and fixed: log its kind, not the text
+        shown = "Full Disk Access needed" if error == FDA_HELP else error
+        log("SMS state %s -> %s%s", self._state, state, f" ({shown})" if error else "")
         self._state, self._error = state, error
         await ws_manager.broadcast({
             "type": "connector_status", "channel": self.channel, "account_key": self.account_key,
@@ -353,6 +383,7 @@ class SmsConnector(Connector):
         async with AsyncSessionLocal() as db:
             account = await crud.get_account(db, self.account_id)
             if account is None:
+                logger.info("SMS account %s gone; sync state not saved", self.account_id)
                 return
             account.sync_state_json = json.dumps(state)
             await db.commit()
@@ -366,14 +397,18 @@ class SmsConnector(Connector):
 
     async def _start_locked(self, generation: int) -> bool:
         if self._stop_generation != generation:  # a stop came after this start was asked for
+            logger.debug("SMS start skipped: stop requested meanwhile")
             return False
         if self._task is not None and not self._task.done():
+            logger.debug("SMS already running")
             return True
         if self.account_id is None:
+            logger.debug("SMS not started: not connected")
             return False
         self._wake = asyncio.Event()
         await self._set_state("syncing")
         self._task = spawn(self._run(), name="sms_sync")
+        logger.info("SMS started for account %s (poll every %.0fs)", self.account_id, self.poll_interval)
         return True
 
     async def stop(self) -> None:
@@ -387,75 +422,131 @@ class SmsConnector(Connector):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await self._set_state("stopped")
+        logger.info("SMS stopped")
 
     async def sync_now(self) -> None:
+        logger.debug("SMS: sync requested now")
         if self._wake is not None:
             self._wake.set()
 
     async def _run(self) -> None:
         delay = self.poll_interval
+        logger.info("SMS poll loop started")
         while True:
             try:
                 await self.sync_once()
+            except asyncio.CancelledError:
+                logger.info("SMS poll loop cancelled")
+                raise
             except ChatDbUnavailable as e:
+                self._last_poll_ok, self._last_error_kind = False, f"chatdb_{e.reason}"
+                self._consecutive_failures += 1
                 if e.reason == "denied":
                     await self._set_state("unauthorized", FDA_HELP)
                 else:
                     await self._set_state("error", e.message)
                 delay = min(max(delay, self.poll_interval) * 2, self.backoff_max)
+                logger.warning(
+                    "SMS poll failed: chat.db %s; failure #%d, next try in %.0fs",
+                    e.reason, self._consecutive_failures, delay,
+                )
             except Exception as e:
                 logger.exception("Messages sync failed")
+                self._last_poll_ok, self._last_error_kind = False, type(e).__name__
+                self._consecutive_failures += 1
                 await self._set_state("error", f"Reading Messages failed: {e}")
                 delay = min(max(delay, self.poll_interval) * 2, self.backoff_max)
+                logger.info("SMS failure #%d, next try in %.0fs", self._consecutive_failures, delay)
             else:
+                self._last_poll_ok, self._last_error_kind = True, None
+                self._consecutive_failures = 0
                 await self._set_state("ready")
                 delay = self.poll_interval
+            self._last_poll_at = time.monotonic()
             assert self._wake is not None
             try:
                 await asyncio.wait_for(self._wake.wait(), delay)
+                logger.debug("SMS poll woken early")
             except asyncio.TimeoutError:
-                pass
+                pass  # the normal poll interval elapsed
             self._wake.clear()
 
     async def sync_once(self) -> None:
         """Finish the initial import if needed, then ingest every new row."""
+        t0 = time.monotonic()
         state = await self._load_state()
         if not state.get("backfilled"):
             await self._backfill(state)
-        last = int(state.get("last_rowid") or 0)
+        last = start = int(state.get("last_rowid") or 0)
+        self._last_rowid = last
+        rows = batches = 0
         while True:
             batch = await asyncio.to_thread(chatdb.read_after, self.db_path, last, CHUNK)
             if not batch.messages:
-                return
+                break
+            batches += 1
+            rows += len(batch.messages)
             await self._ingest_batch(batch, realtime=True)
             last = batch.last_rowid
             state["last_rowid"] = last
             await self._save_state(state)
+            self._last_rowid = last
+        if rows:
+            self._last_new_rows_at = time.monotonic()
+        log = logger.info if rows else logger.debug
+        log(
+            "SMS poll in %.2fs: %d new row(s) in %d batch(es); max ROWID %d -> %d (advanced=%s)",
+            time.monotonic() - t0, rows, batches, start, last, last != start,
+        )
 
     async def _backfill(self, state: dict) -> None:
-        since = datetime.utcnow() - timedelta(days=backfill_days())
+        days = backfill_days()
+        since = datetime.utcnow() - timedelta(days=days)
         snapshot = await asyncio.to_thread(chatdb.max_rowid, self.db_path)
         last = int(state.get("backfill_rowid") or 0)
+        t0 = time.monotonic()
+        rows = batches = 0
+        logger.info(
+            "SMS backfill %s: %d days, snapshot max ROWID %d, from ROWID %d",
+            "resuming" if last else "starting", days, snapshot, last,
+        )
         while True:
             batch = await asyncio.to_thread(chatdb.read_after, self.db_path, last, CHUNK, since)
             if not batch.messages:
                 break
+            tb = time.monotonic()
             await self._ingest_batch(batch, realtime=False)
             last = batch.last_rowid
+            batches += 1
+            rows += len(batch.messages)
             state["backfill_rowid"] = last  # resume point if interrupted
             await self._save_state(state)
+            logger.debug(
+                "SMS backfill batch %d: %d row(s), %d chat(s) in %.2fs; ROWID now %d",
+                batches, len(batch.messages), len(batch.chats), time.monotonic() - tb, last,
+            )
         # Rows past the snapshot that the date filter skipped are old history
         # synced in late; the poll must not import them as new.
         state.pop("backfill_rowid", None)
         state.update(backfilled=True, last_rowid=max(last, snapshot))
         await self._save_state(state)
+        logger.info(
+            "SMS backfill done in %.1fs: %d row(s) in %d batch(es); polling from ROWID %d",
+            time.monotonic() - t0, rows, batches, state["last_rowid"],
+        )
 
     async def _ingest_batch(self, batch: Batch, *, realtime: bool) -> None:
         by_chat: OrderedDict[int, list[RawMessage]] = OrderedDict()
+        orphans = 0
         for raw in batch.messages:
             if raw.chat_id is not None and raw.chat_id in batch.chats:
                 by_chat.setdefault(raw.chat_id, []).append(raw)
+            else:
+                orphans += 1
+        if orphans:
+            logger.debug("SMS batch: %d row(s) without a known chat skipped", orphans)
         live_after = datetime.utcnow() - REALTIME_MAX_AGE
+        n_msgs = n_live = n_reactions = 0
         for chat_id, raws in by_chat.items():
             conv = to_conversation(batch.chats[chat_id])
             reactions = [r for r in (reaction_of(raw) for raw in raws) if r is not None]
@@ -468,8 +559,15 @@ class SmsConnector(Connector):
                     await ingest_service.ingest(self.account_id, self.channel, conv, quiet, source="backfill")
                 if live:
                     await ingest_service.ingest(self.account_id, self.channel, conv, live, source="realtime")
+                n_msgs += len(msgs)
+                n_live += len(live)
             if reactions:
                 await self._apply_reactions(conv.external_id, reactions, live=realtime)
+                n_reactions += len(reactions)
+        logger.debug(
+            "SMS batch ingested: %d row(s), %d chat(s), %d message(s) (%d live), %d reaction(s), realtime=%s",
+            len(batch.messages), len(by_chat), n_msgs, n_live, n_reactions, realtime,
+        )
 
     async def _carry_reactions(self, conv_external_id: str, msgs: list[NormalizedMessage]) -> None:
         """A message imported again keeps its per-reactor map (its meta is
@@ -497,6 +595,7 @@ class SmsConnector(Connector):
         async with AsyncSessionLocal() as db:
             conv = await crud.get_conversation_by_external(db, self.account_id, conv_external_id)
             if conv is None:
+                logger.debug("SMS: %d reaction(s) for a conversation not stored; ignored", len(reactions))
                 return
             for r in reactions:
                 msg = await crud.get_message_by_external(db, conv.id, r.target_guid)
@@ -536,22 +635,30 @@ class SmsConnector(Connector):
     def _attachment_source(self, ref: Optional[str]) -> Path:
 
         if not ref:
+            logger.info("SMS attachment never downloaded to this Mac")
             raise MediaNotFound("This attachment was never downloaded to this Mac")
         root = Path(os.path.normpath(self.attachments_root))
         path = Path(os.path.normpath(os.path.expanduser(ref)))
         if not path.is_absolute() or root not in path.parents:
+            logger.warning("SMS attachment path outside Messages' attachments folder; refused")
             raise MediaNotFound("Not a Messages attachment")
         try:
             resolved = path.resolve(strict=True)
             real_root = root.resolve(strict=True)
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError) as e:
+            logger.info("SMS attachment file is gone (%s)", type(e).__name__)
             raise MediaNotFound("The attachment is no longer on this Mac")
         if real_root not in resolved.parents or not resolved.is_file():
+            logger.warning("SMS attachment resolves outside Messages' folder or is not a file; refused")
             raise MediaNotFound("Not a Messages attachment")
         return resolved
 
     async def fetch_attachment(self, attachment: Any, message: Any, conversation: Any) -> str:
-        src = self._attachment_source(attachment.external_ref)
+        try:
+            src = self._attachment_source(attachment.external_ref)
+        except MediaNotFound:
+            logger.info("SMS attachment %s unavailable", attachment.id)
+            raise
         base = f"media/{conversation.id}/{attachment.id}"
         if is_heic(attachment.mime_type, attachment.filename or src.name):
             rel = f"{base}.jpg"
@@ -562,20 +669,29 @@ class SmsConnector(Connector):
                         .values(mime_type="image/jpeg")
                     )
                     await crud.set_attachment_local_path(db, attachment.id, rel)  # commits both
+                logger.debug("SMS attachment %s converted from HEIC", attachment.id)
                 return rel
+            logger.info("SMS attachment %s: HEIC conversion failed; keeping the original", attachment.id)
         rel = base + extension_for(attachment.filename or src.name, attachment.mime_type)
-        await asyncio.to_thread(_copy_atomic, src, Path(config.DATA_DIR) / rel)
+        try:
+            await asyncio.to_thread(_copy_atomic, src, Path(config.DATA_DIR) / rel)
+        except OSError:
+            logger.warning("SMS attachment %s copy failed", attachment.id, exc_info=True)
+            raise
         async with AsyncSessionLocal() as db:
             await crud.set_attachment_local_path(db, attachment.id, rel)
+        logger.debug("SMS attachment %s copied to media", attachment.id)
         return rel
 
     # -- sign-in ---------------------------------------------------------------------------
 
     async def begin_auth(self, params: dict[str, Any]) -> AuthStep:
         flow_id = secrets.token_urlsafe(12)
+        logger.info("SMS connect flow %s begun", flow_id)
         try:
             own_handle = await asyncio.to_thread(chatdb.probe, self.db_path)
         except ChatDbUnavailable as e:
+            logger.info("SMS connect flow %s: chat.db unavailable (%s)", flow_id, e.reason)
             if e.reason == "denied":
                 return AuthStep(flow_id, "error", title="Full Disk Access needed", message=FDA_HELP)
             return AuthStep(flow_id, "error", title="Messages", message=e.message)
@@ -588,15 +704,18 @@ class SmsConnector(Connector):
                 db, account.id, external_id=ACCOUNT_EXTERNAL_ID, label=ACCOUNT_LABEL, self_identity_id=self_id,
             )
         self.account_id = account.id
+        logger.info("SMS connect flow %s done: account %s (own handle known=%s)", flow_id, account.id, bool(own_handle))
         spawn(self._restart(), name="sms_restart")
         return AuthStep(
             flow_id, "done", title="Messages connected", message=DONE_MESSAGE.format(days=backfill_days()),
         )
 
     async def continue_auth(self, flow_id: str, data: dict[str, Any]) -> AuthStep:
+        logger.info("SMS continue_auth for flow %s: connecting is a single step", flow_id)
         raise AuthFlowError("Unknown or expired sign-in flow")  # connecting is a single step
 
     async def _restart(self) -> None:
+        logger.info("SMS restarting")
         generation = self._stop_generation
         async with self._lifecycle():
             await self._stop_locked()
@@ -605,6 +724,7 @@ class SmsConnector(Connector):
     async def logout(self) -> None:
         """Stop reading Messages. What was imported stays; connecting again
         continues from where the import stopped."""
+        logger.info("SMS disconnecting account %s", self.account_id)
         await self.stop()
         if self.account_id is not None:
             async with AsyncSessionLocal() as db:
@@ -625,6 +745,7 @@ async def _convert_to_jpeg(src: Path, dest: Path) -> bool:
     the original."""
     sips = shutil.which("sips")
     if sips is None:
+        logger.info("sips not found; HEIC kept as is")
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.stem}.part.jpg")
@@ -634,18 +755,22 @@ async def _convert_to_jpeg(src: Path, dest: Path) -> bool:
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
         )
     except OSError:
-        logger.warning("Could not run sips to convert %s", src.name, exc_info=True)
+        logger.warning("Could not run sips to convert a %s file", src.suffix.lower(), exc_info=True)
         return False
     try:
         _, err = await asyncio.wait_for(proc.communicate(), SIPS_TIMEOUT)
     except asyncio.TimeoutError:
+        logger.warning("sips (pid %s) timed out after %.0fs; killed", proc.pid, SIPS_TIMEOUT)
         proc.kill()
         await proc.wait()
         err, ok = b"timed out", False
     else:
         ok = proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0
     if not ok:
-        logger.warning("sips could not convert %s: %s", src.name, (err or b"").decode(errors="replace").strip()[-300:])
+        logger.warning(
+            "sips could not convert a %s file (exit %s): %s", src.suffix.lower(), proc.returncode,
+            (err or b"").decode(errors="replace").replace(str(src), "<src>").strip()[-300:],
+        )
         tmp.unlink(missing_ok=True)
         return False
     os.replace(tmp, dest)

@@ -15,6 +15,7 @@ The org mutation hooks (rename / merge / delete) rewrite both keys in one
 ``update_prefs`` cycle; call them right after the DB commit.
 """
 
+import logging
 from typing import Iterable, Optional
 
 from sqlalchemy import select
@@ -23,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.prefs import load_prefs, update_prefs
 from backend.db.crud import name_key
 from backend.db.models import Organization
+
+logger = logging.getLogger(__name__)
 
 IDS_KEY = "user_organization_ids"
 NAMES_KEY = "user_organizations"
@@ -149,6 +152,8 @@ def _store(ids: list[int], names: list[str]) -> None:
         prefs[NAMES_KEY] = list(names)
     current_ids, current_names = read_user_org_prefs()
     if current_ids != ids or current_names != names:
+        logger.info("User orgs updated: %d id(s), %d name entr(ies) (was %d/%d)",
+                    len(ids), len(names), len(current_ids), len(current_names))
         update_prefs(mutate)
 
 
@@ -183,6 +188,7 @@ def on_org_renamed(org_id: int, old_name: str, new_name: str) -> None:
     entry is upgraded to the id)."""
     if not _mentions(org_id, old_name):
         return
+    logger.info("User orgs: org %d renamed; updating prefs", org_id)
 
     def mutate(ids, names):
         if org_id not in ids:
@@ -198,6 +204,7 @@ def on_org_merged(source_id: int, source_name: str, target_id: int, target_name:
     """The source org is gone: membership moves to the target."""
     if not _mentions(source_id, source_name):
         return
+    logger.info("User orgs: org %d merged into %d; updating prefs", source_id, target_id)
 
     def mutate(ids, names):
         ids = [target_id if i == source_id else i for i in ids]
@@ -214,4 +221,5 @@ def on_org_deleted(org_id: int, name: str) -> None:
     """The org no longer exists (positions detached or deleted): drop it."""
     if not _mentions(org_id, name):
         return
+    logger.info("User orgs: org %d deleted; updating prefs", org_id)
     _rewrite(lambda ids, names: ([i for i in ids if i != org_id], _replace_name(names, name, None)))

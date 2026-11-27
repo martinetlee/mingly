@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Optional
 
@@ -14,6 +15,8 @@ from backend.llm.base import (
     StreamDelta,
     ToolCall,
 )
+
+logger = logging.getLogger(__name__)
 
 # Vault key holding the API key (see backend.secrets). Set via PUT /api/llm/keys/openai.
 API_KEY_SECRET = "openai_api_key"
@@ -96,6 +99,30 @@ class OpenAIProvider(BaseLLMProvider):
         temperature: float = 0.3,
         tools: Optional[list] = None,
     ) -> CompletionResponse:
+        return await self._logged_complete(
+            self._complete(messages, max_tokens=max_tokens, temperature=temperature, tools=tools),
+            len(messages), len(tools or []),
+        )
+
+    def stream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        max_tokens: int = 1024,
+        temperature: float = 0.3,
+    ) -> AsyncIterator[StreamDelta]:
+        return self._logged_stream(
+            self._stream(messages, max_tokens=max_tokens, temperature=temperature), len(messages),
+        )
+
+    async def _complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        max_tokens: int = 1024,
+        temperature: float = 0.3,
+        tools: Optional[list] = None,
+    ) -> CompletionResponse:
         body = self._body(messages, max_tokens, temperature, stream=False)
         if tools:
             body["tools"] = tools
@@ -137,7 +164,7 @@ class OpenAIProvider(BaseLLMProvider):
             reasoning=msg.get("reasoning") or msg.get("reasoning_content") or None,
         )
 
-    async def stream(
+    async def _stream(
         self,
         messages: list[ChatMessage],
         *,
@@ -162,6 +189,7 @@ class OpenAIProvider(BaseLLMProvider):
                     try:
                         data = json.loads(chunk)
                     except json.JSONDecodeError:
+                        logger.debug("LLM %s stream: skipped an unparseable line", self.provider_name, exc_info=True)
                         continue
                     if data.get("error"):
                         raise LLMError(str(data["error"])[:500], provider=self.provider_name)
@@ -182,4 +210,6 @@ class OpenAIProvider(BaseLLMProvider):
             resp = await self._http().get(f"{self.base_url}/models", headers=self._headers(), timeout=5.0)
             return resp.status_code == 200
         except Exception:
+            logger.debug("LLM health check failed provider=%s instance=%s model=%s",
+                         self.provider_name, self.instance_name, self.model, exc_info=True)
             return False

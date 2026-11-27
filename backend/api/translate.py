@@ -32,5 +32,5 @@ async def translate(req: TranslateRequest) -> TranslateResponse:
         result = await translate_message(req.text, req.target_language)
         return TranslateResponse(translation=result)
     except LLMError as e:
-        logger.error("Translation failed: %s", e)
+        logger.error("Translation failed: %s", type(e).__name__, exc_info=True)
         raise HTTPException(status_code=503, detail=str(e))

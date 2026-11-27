@@ -13,6 +13,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Optional, Union
@@ -167,6 +168,7 @@ async def _dismissal_cloud_status(conn: AsyncConnection) -> None:
         try:
             data = json.loads(raw)
         except (TypeError, ValueError):
+            logger.debug("scam_dismissals %s: payload_json unparseable, left as is", row_id)
             continue
         if not isinstance(data, dict) or "cloud_skipped" not in data:
             continue
@@ -297,6 +299,12 @@ async def run_migrations(conn: AsyncConnection, *, fresh: bool = False) -> None:
     await conn.commit()
 
     migrations = all_migrations()
+    todo = [v for v, _, _ in migrations if v not in applied]
+    logger.info(
+        "Migrations: %d known, %d applied, %d pending%s (fresh=%s)",
+        len(migrations), len(applied), len(todo), f" {todo}" if todo else "", fresh,
+    )
+    run_started = time.monotonic()
     if not fresh:
         pending = [v for v, _, _ in migrations if v not in applied and v >= BACKUP_FROM_VERSION]
         if pending:
@@ -307,6 +315,7 @@ async def run_migrations(conn: AsyncConnection, *, fresh: bool = False) -> None:
             continue
 
         logger.info("Applying migration %d: %s", version, description)
+        step_started = time.monotonic()
         # pysqlite only opens a transaction implicitly before DML, so DDL
         # would otherwise autocommit statement by statement. An explicit
         # BEGIN makes the whole migration (DDL + its record) atomic.
@@ -324,6 +333,10 @@ async def run_migrations(conn: AsyncConnection, *, fresh: bool = False) -> None:
                         raise RuntimeError(f"Migration {version} would add foreign-key violations: {sorted(added)[:10]}")
                 await _record_migration(conn, version, description)
             except BaseException:
+                logger.error(
+                    "Migration %d failed after %.0fms; rolled back, startup aborts",
+                    version, (time.monotonic() - step_started) * 1000, exc_info=True,
+                )
                 await conn.rollback()
                 raise
             await conn.commit()
@@ -331,7 +344,9 @@ async def run_migrations(conn: AsyncConnection, *, fresh: bool = False) -> None:
             if fk_off:
                 await conn.exec_driver_sql("PRAGMA foreign_keys=ON")
                 await conn.commit()
-        logger.info("Migration %d applied successfully", version)
+        logger.info("Migration %d applied successfully in %.0fms", version, (time.monotonic() - step_started) * 1000)
+    if todo:
+        logger.info("All %d pending migration(s) applied in %.0fms", len(todo), (time.monotonic() - run_started) * 1000)
 
     # Seed default tags (idempotent via INSERT OR IGNORE)
     _SEED_VERSION = 0
@@ -373,13 +388,22 @@ async def _backup_before(conn: AsyncConnection, version: int) -> Optional[Path]:
     down-migrations). Keeps the newest BACKUPS_KEPT snapshots."""
     src = await _database_path(conn)
     if src is None or not src.exists():
+        logger.info("No database file to back up before migration %d (in-memory or missing)", version)
         return None
     backups = src.parent / "backups"
     backups.mkdir(parents=True, exist_ok=True)
     dest = backups / f"{src.stem}-pre-v{version}-{datetime.utcnow():%Y%m%d%H%M%S}.db"
-    await asyncio.to_thread(_copy_database, src, dest)
-    logger.info("Backed up database to %s before migration %d", dest, version)
+    started = time.monotonic()
+    try:
+        await asyncio.to_thread(_copy_database, src, dest)
+    except Exception:
+        logger.error("Database backup to %s before migration %d failed", dest, version, exc_info=True)
+        raise
+    logger.info(
+        "Backed up database to %s before migration %d (%.0fms)", dest, version, (time.monotonic() - started) * 1000,
+    )
     for old in sorted(backups.glob(f"{src.stem}-pre-v*.db"), key=lambda p: p.stat().st_mtime)[:-BACKUPS_KEPT]:
+        logger.info("Removing old migration backup %s", old.name)
         old.unlink(missing_ok=True)
     return dest
 
@@ -392,7 +416,10 @@ async def _apply_statements(
             try:
                 await stmt(conn)
             except Exception as exc:
-                logger.error("Migration %d failed in step %s -- %s", version, getattr(stmt, "__name__", stmt), exc)
+                logger.error(
+                    "Migration %d failed in step %s -- %s", version, getattr(stmt, "__name__", stmt), exc,
+                    exc_info=True,
+                )
                 raise
             continue
         try:

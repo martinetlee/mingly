@@ -119,6 +119,8 @@ class DMArchive:
         self._dialogs_enumerated_at: Optional[datetime] = None
         self._last_broadcast = 0.0
         self._trailing: Optional[asyncio.Task] = None
+        # Per-chat counters for the log (reset by _process).
+        self._stats: dict[str, int] = {"pages": 0, "messages": 0, "stored": 0}
 
     # -- status ---------------------------------------------------------------
 
@@ -193,8 +195,10 @@ class DMArchive:
         if state == "idle" and self.paused:
             state = "paused"
         changed = state != self.state
+        old = self.state
         self.state = state
         if changed:
+            logger.info("DM archive state %s -> %s", old, state)
             await self._broadcast(force=True)
 
     # -- controls ---------------------------------------------------------------
@@ -212,6 +216,7 @@ class DMArchive:
         """Called by the runtime once its startup sequence is done. Honors a
         pause the user set in an earlier session."""
         self.paused = bool(prefs.get_pref(PREF_PAUSED, False))
+        logger.info("DM archive auto_start (paused=%s, include_bots=%s)", self.paused, _include_bots())
         self._ensure_worker()
         self._poke()
 
@@ -219,6 +224,7 @@ class DMArchive:
         """Resume (or start) the background archive."""
         self.paused = False
         prefs.update_prefs(lambda p: p.pop(PREF_PAUSED, None))
+        logger.info("DM archive start/resume requested (state=%s)", self.state)
         if self.state in ("paused", "stopped"):
             self.state = "running"
         self._ensure_worker()
@@ -229,6 +235,7 @@ class DMArchive:
         Explicit request_chat work is still served."""
         self.paused = True
         prefs.update_prefs(lambda p: p.__setitem__(PREF_PAUSED, True))
+        logger.info("DM archive pause requested (state=%s)", self.state)
         if self.state in ("running", "idle"):
             self.state = "paused"
         self._poke()
@@ -237,6 +244,10 @@ class DMArchive:
         """Cancel the worker (runtime stop: lock, logout, reset). Progress is
         durable; the next start resumes from the coverage rows."""
         task = get_running(JOB_KEY)
+        logger.info(
+            "DM archive stop (state=%s, worker_running=%s, queued=%d, waiters=%d)",
+            self.state, task is not None, len(self._queue), len(self._waiters),
+        )
         if task is not None:
             task.cancel()
         self.state = "stopped"
@@ -261,6 +272,10 @@ class DMArchive:
         elif priority:
             self._queue.remove(conversation_id)
             self._queue.insert(0, conversation_id)
+        logger.info(
+            "DM archive: conversation %s requested (priority=%s, kind=%s, queue=%d)",
+            conversation_id, priority, self._queue_types.get(conversation_id), len(self._queue),
+        )
         self._ensure_worker()
         self._poke()
         await self._broadcast()
@@ -278,7 +293,7 @@ class DMArchive:
             try:
                 await asyncio.wait_for(asyncio.shield(fut), timeout)
             except asyncio.TimeoutError:
-                pass
+                logger.debug("DM archive: wait for conversation %s timed out after %ss", conversation_id, timeout)
             finally:
                 waiters = self._waiters.get(conversation_id)
                 if waiters and fut in waiters:
@@ -298,7 +313,7 @@ class DMArchive:
         try:
             await asyncio.wait_for(ev.wait(), timeout)
         except asyncio.TimeoutError:
-            pass
+            pass  # expected: the wait's timeout is the next scheduled step
         ev.clear()
 
     def _should_yield(self) -> bool:
@@ -306,6 +321,7 @@ class DMArchive:
 
     async def _run(self) -> None:
         self.started_at = datetime.utcnow()
+        logger.info("DM archive worker started (state was %s)", self.state)
         self.state = "running"
         await self._broadcast(force=True)
         try:
@@ -318,14 +334,19 @@ class DMArchive:
                     logger.exception("DM archive step failed; retrying shortly")
                     await self._set_state("idle")
                     await self._wait_wake(30)
+        except asyncio.CancelledError:
+            logger.info("DM archive worker cancelled")
+            raise
         finally:
             self.current_chat = None
             if self.state != "stopped":
                 self.state = "stopped"
+            logger.info("DM archive worker exited")
 
     async def _step(self) -> None:
         client = await tg_client.connected_client(require=False)
         if client is None:
+            logger.debug("DM archive: no connected client; retrying in %ss", NO_CLIENT_RETRY_SECONDS)
             await self._set_state("idle")
             await self._wait_wake(NO_CLIENT_RETRY_SECONDS)
             return
@@ -333,6 +354,9 @@ class DMArchive:
             return
         await self._refresh_counts()
 
+        logger.debug(
+            "DM archive step: queue=%d paused=%s counts=%s", len(self._queue), self.paused, self._counts,
+        )
         if self._queue:
             conversation_id = self._queue.pop(0)
             await self._process(client, conversation_id, preemptible=False)
@@ -345,6 +369,7 @@ class DMArchive:
             return
 
         conversation_id, retry_in = await self._next_backlog()
+        logger.debug("DM archive backlog: next=%s retry_in=%s", conversation_id, retry_in)
         if conversation_id is not None:
             await self._process(client, conversation_id, preemptible=True)
             return
@@ -360,6 +385,7 @@ class DMArchive:
         wait = TOPUP_INTERVAL_SECONDS - since_topup
         if retry_in is not None:
             wait = min(wait, retry_in)
+        logger.debug("DM archive idle for up to %.0fs", max(1.0, wait))
         await self._wait_wake(max(1.0, wait))
 
     async def _enumerate_dialogs(self) -> bool:
@@ -372,12 +398,16 @@ class DMArchive:
             return True
         if tg_sync.last_full_dialog_sync is not None and now - tg_sync.last_full_dialog_sync < fresh:
             self._dialogs_enumerated_at = tg_sync.last_full_dialog_sync
+            logger.debug("DM archive: reusing dialog enumeration from the runtime startup")
             return True
         await self._set_state("running")
         self.current_chat = None
+        t0 = time.monotonic()
+        logger.info("DM archive: enumerating all dialogs")
         try:
             await tg_sync.sync_dialogs(limit=None, include_archived=True)
         except FloodWaitError as e:
+            logger.info("DM archive: dialog enumeration hit FloodWait %ss", e.seconds)
             await self._flood_sleep(e.seconds)
             return False
         except asyncio.CancelledError:
@@ -387,6 +417,7 @@ class DMArchive:
             await self._wait_wake(60)
             return False
         self._dialogs_enumerated_at = datetime.utcnow()
+        logger.info("DM archive: dialog enumeration done in %.1fs", time.monotonic() - t0)
         return True
 
     async def _next_backlog(self) -> tuple[Optional[int], Optional[float]]:
@@ -404,14 +435,22 @@ class DMArchive:
                 )
             )).all()
         retry_in: Optional[float] = None
+        backing_off = 0
         for conversation_id, error, attempts, last_walk_at in rows:
             if error is None or last_walk_at is None:
+                logger.debug("DM archive backlog: %d incomplete, %d backing off before %s",
+                             len(rows), backing_off, conversation_id)
                 return conversation_id, None
             due = last_walk_at + _retry_after(attempts or 1)
             if due <= now:
+                logger.debug("DM archive backlog: retrying %s (attempts=%s)", conversation_id, attempts)
                 return conversation_id, None
+            backing_off += 1
             wait = (due - now).total_seconds()
             retry_in = wait if retry_in is None else min(retry_in, wait)
+        if rows:
+            logger.debug("DM archive backlog: all %d incomplete DMs backing off; next due in %.0fs",
+                         len(rows), retry_in or 0)
         return None, retry_in
 
     async def _topup_pass(self, client) -> None:
@@ -434,11 +473,18 @@ class DMArchive:
                 )
                 .order_by(Conversation.last_activity_at.is_(None), Conversation.last_activity_at.desc())
             )).scalars().all()
+        t0 = time.monotonic()
+        logger.info("DM archive top-up pass: %d DMs due", len(due))
+        done = 0
         for conversation_id in due:
             if self._should_yield():
+                logger.info("DM archive top-up pass yielded after %d/%d DMs (queue=%d, paused=%s)",
+                            done, len(due), len(self._queue), self.paused)
                 return  # resumed on the next pass; nothing marked done
             await self._process(client, conversation_id, preemptible=True)
+            done += 1
         self.last_topup_at = datetime.utcnow()
+        logger.info("DM archive top-up pass finished: %d DMs in %.1fs", done, time.monotonic() - t0)
         await self._broadcast(force=True)
 
     # -- one chat ------------------------------------------------------------------
@@ -448,17 +494,26 @@ class DMArchive:
         async with AsyncSessionLocal() as db:
             conv = await crud.get_conversation(db, conversation_id)
             if conv is None or conv.account is None or conv.account.channel != ids.CHANNEL:
+                logger.info("DM archive: conversation %s is not a Telegram conversation; skipped", conversation_id)
                 self._resolve(conversation_id)
                 return
             covered = await crud.get_or_create_coverage(db, conversation_id)
             await db.commit()
             complete = covered.history_complete
+            prior_attempts = covered.attempts or 0
         peer = ids.peer_id_of(conv)
         self.current_chat = {"conversation_id": conversation_id, "title": conv.title}
         await self._set_state("running")
         await self._broadcast()
         forum = bool(conv.is_forum)
         changed = False
+        mode = "topup" if complete else "walk"
+        t0 = time.monotonic()
+        self._stats = {"pages": 0, "messages": 0, "stored": 0}
+        logger.info(
+            "DM archive: %s conversation %s started (kind=%s, preemptible=%s, prior_attempts=%d)",
+            mode, conversation_id, conv.kind, preemptible, prior_attempts,
+        )
         try:
             while True:
                 try:
@@ -468,15 +523,34 @@ class DMArchive:
                     changed |= await self._topup(client, conversation_id, peer, forum, preemptible)
                     break
                 except FloodWaitError as e:
+                    logger.info("DM archive: conversation %s hit FloodWait %ss", conversation_id, e.seconds)
                     await self._flood_sleep(e.seconds)
             await self._record_success(conversation_id)
             self._resolve(conversation_id)
+            logger.info(
+                "DM archive: %s conversation %s finished: %d messages in %d pages, %d stored/updated, "
+                "changed=%s in %.1fs",
+                mode, conversation_id, self._stats["messages"], self._stats["pages"], self._stats["stored"],
+                changed, time.monotonic() - t0,
+            )
         except _Preempted:
-            pass  # cursor saved with the last page; resumed later
+            # cursor saved with the last page; resumed later
+            logger.info(
+                "DM archive: %s conversation %s preempted after %d pages (queue=%d, paused=%s) in %.1fs",
+                mode, conversation_id, self._stats["pages"], len(self._queue), self.paused, time.monotonic() - t0,
+            )
         except asyncio.CancelledError:
+            logger.info("DM archive: %s conversation %s cancelled after %d pages",
+                        mode, conversation_id, self._stats["pages"])
             raise
         except Exception as e:
-            logger.info("DM archive: chat %s failed: %s", conversation_id, e)
+            attempts = prior_attempts + 1
+            logger.warning(
+                "DM archive: %s conversation %s failed (attempt %d, %s: %s) after %d pages in %.1fs; "
+                "next retry in %ds",
+                mode, conversation_id, attempts, type(e).__name__, e, self._stats["pages"],
+                time.monotonic() - t0, int(_retry_after(attempts).total_seconds()), exc_info=True,
+            )
             await self._record_error(conversation_id, e)
             self._resolve(conversation_id)
         finally:
@@ -490,9 +564,14 @@ class DMArchive:
         """One history RPC worth of tokens, showing a shared FloodWait as such."""
         remaining = coordinator.limiter.flood_remaining
         if remaining > 0:
+            logger.info("DM archive: waiting out shared FloodWait gate (%ss)", remaining)
             self.flood_wait_until = datetime.utcnow() + timedelta(seconds=remaining)
             await self._set_state("waiting_flood")
+        t0 = time.monotonic()
         await coordinator.limiter.acquire(1)
+        waited = time.monotonic() - t0
+        if waited > 1:
+            logger.debug("DM archive: rate limiter wait %.1fs", waited)
         if self.state == "waiting_flood":
             self.flood_wait_until = None
             await self._set_state("running")
@@ -504,6 +583,7 @@ class DMArchive:
         await self._set_state("waiting_flood")
         await asyncio.sleep(seconds + 1)
         self.flood_wait_until = None
+        logger.info("DM archive: FloodWait %ss over; resuming", seconds)
         await self._set_state("running")
 
     async def _walk(self, client, conversation_id: int, peer: int, forum: bool, preemptible: bool) -> bool:
@@ -514,6 +594,7 @@ class DMArchive:
             cursor = cov.walk_cursor_seq
             top = cov.newest_contiguous_seq if cursor is not None else None
         fresh = cursor is None
+        logger.debug("DM archive walk %s: from cursor=%s (fresh=%s, top=%s)", conversation_id, cursor, fresh, top)
         changed = False
         batch: list = []
         fetched = 0
@@ -539,6 +620,8 @@ class DMArchive:
                 cov.newest_contiguous_seq = top or 0  # empty chat: top-up from the start
             cov.last_walk_at = datetime.utcnow()
             await db.commit()
+        logger.info("DM archive walk %s: history complete (%d messages fetched this walk, top=%s)",
+                    conversation_id, fetched, top)
         return changed
 
     async def _save_walk_page(self, conversation_id: int, batch: list, top: Optional[int], forum: bool) -> bool:
@@ -552,6 +635,9 @@ class DMArchive:
                 cov.newest_contiguous_seq = top
             cov.last_walk_at = datetime.utcnow()
             await db.commit()  # page + cursor in one transaction
+        self._note_page(len(batch), res)
+        logger.debug("DM archive walk %s: page of %d saved (%d new, %d updated), cursor=%s",
+                     conversation_id, len(batch), len(res["created"]), len(res["updated"]), lowest)
         return bool(res["created"] or res["updated"])
 
     async def _topup(self, client, conversation_id: int, peer: int, forum: bool, preemptible: bool) -> bool:
@@ -560,6 +646,7 @@ class DMArchive:
         async with AsyncSessionLocal() as db:
             cov = await crud.get_or_create_coverage(db, conversation_id)
             min_id = cov.newest_contiguous_seq or 0
+        logger.debug("DM archive top-up %s: from min_id=%s", conversation_id, min_id)
         changed = False
         batch: list = []
         fetched = 0
@@ -588,8 +675,20 @@ class DMArchive:
                     cov.oldest_seq = min(m.id for m in batch)
             if done:
                 cov.last_topup_at = datetime.utcnow()
+            newest = cov.newest_contiguous_seq
             await db.commit()
+        if batch:
+            self._note_page(len(batch), res)
+        logger.debug("DM archive top-up %s: page of %d saved (%d new, %d updated, done=%s), newest=%s",
+                     conversation_id, len(batch), len(res["created"]), len(res["updated"]), done, newest)
         return bool(res["created"] or res["updated"])
+
+    def _note_page(self, n: int, res: dict) -> None:
+        stats = getattr(self, "_stats", None)
+        if stats is not None:
+            stats["pages"] += 1
+            stats["messages"] += n
+            stats["stored"] += len(res["created"]) + len(res["updated"])
 
     async def _record_success(self, conversation_id: int) -> None:
         async with AsyncSessionLocal() as db:

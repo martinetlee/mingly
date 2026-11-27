@@ -113,7 +113,8 @@ class ScamDetectionService:
             results = await self._are_flagged(tg_users) if tg_users else {}
             await self._apply_user_flags(request_id, results)
         except Exception as e:
-            logger.error("areFlaggedScams failed: %s", e)
+            logger.error("areFlaggedScams failed request=%s identities=%d: %s", request_id, len(identity_ids),
+                         type(e).__name__, exc_info=True)
             await self._mark_request(request_id, "failed")
 
     async def _are_flagged(self, tg_users: dict[int, int]) -> dict[int, ScamCheckResult]:
@@ -158,7 +159,8 @@ class ScamDetectionService:
         try:
             result = await self._client.is_this_scam(request_id, req)
         except Exception as e:
-            logger.error("isThisScam failed for conversation %s: %s", req.conversation_id, e)
+            logger.error("isThisScam failed request=%s conversation_id=%s: %s", request_id, req.conversation_id,
+                         type(e).__name__, exc_info=True)
             result = ScamCheckResult(is_scam=False, confidence=0.0, reason="",
                                      error=f"Scam detection failed: {e or type(e).__name__}")
         await self._apply_result(request_id, req, result, source=source)
@@ -292,7 +294,7 @@ class ScamDetectionService:
                 if flagged:
                     await self._apply_user_flags(request_id, flagged, mark_request=False)
             except Exception as e:
-                logger.warning("are_flagged_scams check failed: %s", e)
+                logger.warning("are_flagged_scams check failed: %s", e, exc_info=True)
 
     async def _apply_user_flags(
         self, request_id: str, results: dict[int, ScamCheckResult], mark_request: bool = True
@@ -349,6 +351,7 @@ class ScamDetectionService:
         try:
             return json.loads(req.payload_json).get("source") or "callback"
         except (ValueError, TypeError, AttributeError):
+            logger.debug("Scam request %s: no source in payload; assuming callback", req.id, exc_info=True)
             return "callback"
 
     async def handle_api_response(self, request_id: str, response: dict) -> None:
@@ -382,6 +385,7 @@ class ScamDetectionService:
             return
         scan_req = await self._request_from_row(req)
         if scan_req is None:
+            logger.warning("Scam callback %s: request has no rebuildable scan target; marked failed", request_id)
             await self._mark_request(request_id, "failed")
             return
         await self._apply_result(request_id, scan_req, check_result, source=self._source_of(req))
@@ -438,8 +442,10 @@ class ScamDetectionService:
                     await self._mark_request(req.request_id, "superseded")
                     requeue.append((req.related_conversation_id, json.loads(req.related_message_ids_json or "[]")))
             except Exception as e:
-                logger.error("Failed to resume scam check %s: %s", req.request_id, e)
+                logger.error("Failed to resume scam check %s: %s", req.request_id, e, exc_info=True)
                 await self._mark_request(req.request_id, "failed")
+        if requeue:
+            logger.info("Resumed scam checks: %d requeued", len(requeue))
         return requeue
 
     async def _handle_followup(self, req: ScamCheckRequest, followup: dict) -> None:
@@ -490,7 +496,7 @@ class ScamDetectionService:
                 if scan_req is not None:
                     await self._apply_result(req.request_id, scan_req, response, source=self._source_of(req))
         except Exception as e:
-            logger.error("Follow-up response failed for %s: %s", req.request_id, e)
+            logger.error("Follow-up response failed for %s: %s", req.request_id, e, exc_info=True)
             await self._mark_request(req.request_id, "failed")
 
     # ------------------------------------------------------------------

@@ -105,9 +105,11 @@ def start_sync_loop() -> bool:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        logger.debug("Shield cloud sync loop not started: no running event loop")
         return False
 
     _loop_task = spawn(_sync_loop(), name="cloud_sync_loop")
+    logger.info("Shield cloud sync loop started")
     return True
 
 
@@ -142,7 +144,7 @@ def init_cloud_sync_manager() -> "CloudSyncManager":
         try:
             _manager._last_synced_at = datetime.fromisoformat(str(last_synced).rstrip("Z"))
         except (ValueError, TypeError):
-            pass
+            logger.warning("Invalid shield_last_synced_at pref; ignoring", exc_info=True)
     _manager._last_sync_status = get_pref("shield_last_sync_status")
     _manager._last_sync_error = get_pref("shield_last_sync_error")
     _manager._last_sync_details = get_pref("shield_last_sync_details")
@@ -253,6 +255,7 @@ class CloudSyncManager(CloudUploads):
         try:
             manifest = await self._get_manifest()
             if manifest is None:
+                logger.warning("Cloud sync failed: manifest unavailable")
                 result.status = "failed"
                 result.error = "Could not reach cloud server"
                 self._record_state(result)
@@ -276,7 +279,7 @@ class CloudSyncManager(CloudUploads):
                 try:
                     setattr(result, attr, await fn())
                 except Exception as e:
-                    logger.warning("Cloud sync %s failed: %s", label, e)
+                    logger.warning("Cloud sync %s failed: %s", label, e, exc_info=True)
                     sync_errors.append(f"{label}: {e}")
 
             self._last_synced_at = datetime.utcnow()
@@ -289,7 +292,7 @@ class CloudSyncManager(CloudUploads):
                 result.scan_results_submitted, result.dismissals_submitted, result.analytics_submitted,
             )
         except Exception as e:
-            logger.warning("Cloud sync failed: %s", e)
+            logger.warning("Cloud sync failed: %s", e, exc_info=True)
             result.status = "failed"
             result.error = str(e)
         self._record_state(result)
@@ -383,7 +386,7 @@ class CloudSyncManager(CloudUploads):
                 from backend.scam.tools.ml_prefilter import reload_ensemble
                 await reload_ensemble()
             except ImportError:
-                pass
+                logger.debug("ML prefilter unavailable; skipped model reload", exc_info=True)
         for fname in updated:
             if fname not in ("scam_pipeline.json", "scam_signatures.json") and not fname.startswith("ml_models/"):
                 invalidate_cache(fname)
@@ -430,6 +433,7 @@ class CloudSyncManager(CloudUploads):
             data = json.loads(path.read_text(encoding="utf-8"))
             return str(data.get("version", ""))
         except Exception:
+            logger.debug("No readable local version for %s", path.name, exc_info=True)
             return ""
 
 

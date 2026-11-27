@@ -45,11 +45,13 @@ _inspectors: list[MessageInspector] = []
 def add_message_inspector(inspector: MessageInspector) -> None:
     if inspector not in _inspectors:
         _inspectors.append(inspector)
+        logger.info("Message inspector registered: %s (%d total)", type(inspector).__name__, len(_inspectors))
 
 
 def remove_message_inspector(inspector: MessageInspector) -> None:
     if inspector in _inspectors:
         _inspectors.remove(inspector)
+        logger.info("Message inspector removed: %s (%d left)", type(inspector).__name__, len(_inspectors))
 
 
 async def inspect_messages(conversation_id: int, message_ids: list[int], source: str) -> None:
@@ -87,8 +89,12 @@ async def stamp_triage(conversation_id: int, date: datetime) -> None:
 
 async def _reopen_catchup(conversation_id: int) -> None:
     """An incoming message reopens a handled catch-up item."""
-    async with AsyncSessionLocal() as db:
-        await crud.reopen_handled_catchup(db, conversation_id)
+    try:
+        async with AsyncSessionLocal() as db:
+            await crud.reopen_handled_catchup(db, conversation_id)
+    except Exception:
+        logger.warning("Catch-up reopen failed for conversation %s", conversation_id, exc_info=True)
+        raise
 
 
 def _channel(conv: Conversation) -> Optional[str]:
@@ -97,6 +103,7 @@ def _channel(conv: Conversation) -> Optional[str]:
     try:
         return channel_of(conv)
     except DetachedInstanceError:  # account not loaded on a detached row
+        logger.debug("Conversation %s: channel unknown (detached row)", conv.id)
         return None
 
 
@@ -107,6 +114,7 @@ async def _serialized(saved: Message) -> dict:
         rows = await crud.get_reply_previews(db, [saved.id])
         if rows:
             return (await messages_out(db, rows))[0]
+    logger.debug("Message %s gone before serializing; sending the row as held", saved.id)
     return message_out(saved)  # deleted meanwhile: the row we have
 
 
@@ -137,6 +145,7 @@ async def message_received(conv: Conversation, saved: Message, *, sender_profile
     })
 
     if saved.is_outgoing:
+        logger.debug("Fanout conversation=%s message=%s (outgoing): broadcast only", conv.id, saved.id)
         return
 
     if saved.text:
@@ -145,7 +154,12 @@ async def message_received(conv: Conversation, saved: Message, *, sender_profile
         await inspect_messages(conv.id, [saved.id], "realtime")
 
     pref = prefs.get_notif_pref(channel)
-    if pref == "all" or (pref == "tracked" and conv.is_tracked):
+    notify = pref == "all" or (pref == "tracked" and conv.is_tracked)
+    logger.debug(
+        "Fanout conversation=%s message=%s channel=%s: inspected=%s notify=%s (pref %s)",
+        conv.id, saved.id, channel, bool(saved.text), notify, pref,
+    )
+    if notify:
         body_text = (saved.text or saved.subject or "")[:100]
         body = f"{saved.sender_name}: {body_text}" if saved.sender_name else body_text
         send_native_notification(conv.title or "", body, conversation_id=conv.id)

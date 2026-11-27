@@ -11,6 +11,7 @@ Origin isn't the app's own (or the Vite dev server in development).
 """
 
 import json
+import logging
 import sys
 from typing import Optional
 from urllib.parse import urlsplit
@@ -22,6 +23,8 @@ from backend.config import API_PORT
 from backend.features import shield_enabled
 from backend.sessions import has_sessions, is_valid_session_token
 from backend.ws import manager as ws
+
+logger = logging.getLogger(__name__)
 
 # ── Session tokens ───────────────────────────────────────────────────────────
 
@@ -94,6 +97,7 @@ def is_allowed_host(host: Optional[str], port: Optional[int] = None) -> bool:
     try:
         host_port = parts.port
     except ValueError:
+        logger.debug("Host header has an invalid port", exc_info=True)
         return False
     if parts.hostname not in _LOOPBACK_HOSTNAMES:
         return False
@@ -136,6 +140,9 @@ class HostOriginMiddleware:
         if reason is None:
             await self.app(scope, receive, send)
             return
+        logger.warning(
+            "Rejected %s %s %s: %s", scope["type"], scope.get("method", "-"), scope.get("path", "?"), reason,
+        )
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 4003, "reason": reason})
             return

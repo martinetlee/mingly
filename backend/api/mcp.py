@@ -128,12 +128,16 @@ def _new_session(client_name: Optional[str] = None) -> str:
     if len(_sessions) >= _MAX_SESSIONS:
         oldest = min(_sessions, key=lambda k: _sessions[k]["created"])
         _sessions.pop(oldest, None)
+        logger.info("MCP session cap (%d) reached: evicted the oldest session", _MAX_SESSIONS)
     _sessions[sid] = {"created": time.monotonic(), "client_name": client_name}
+    logger.info("MCP session started (%d open)", len(_sessions))
     return sid
 
 
 def clear_mcp_sessions() -> None:
     """Called on vault lock as hygiene; auth already dies with the vault."""
+    if _sessions:
+        logger.info("Clearing %d MCP session(s) on vault lock", len(_sessions))
     _sessions.clear()
 
 
@@ -169,22 +173,27 @@ def _gate(request: Request) -> Optional[Response]:
     # The app-wide middleware already requires a loopback Host; MCP clients
     # connect directly, so also pin the exact port.
     if not is_allowed_host(request.headers.get("host"), port=API_PORT):
+        logger.warning("MCP request rejected: host/port not allowed")
         return Response(status_code=403)
 
     origin = request.headers.get("origin")
     if origin is not None and not _is_allowed_origin(origin):
+        logger.warning("MCP request rejected: origin not allowed")
         return Response(status_code=403)
 
     # While disabled or vault-locked the endpoint does not exist.
     key = get_secret("mcp_api_key")
     if not get_mcp_enabled() or key is None:
+        logger.debug("MCP request refused: %s", "disabled" if not get_mcp_enabled() else "vault locked / no key")
         return Response(status_code=404)
 
     auth = request.headers.get("authorization", "")
     if not auth.startswith("Bearer "):
+        logger.warning("MCP request rejected: missing bearer key")
         return Response(status_code=401)
     provided = auth[len("Bearer "):].strip()
     if not pysecrets.compare_digest(provided, key):
+        logger.warning("MCP request rejected: wrong bearer key")
         return Response(status_code=401)
     return None
 
@@ -192,8 +201,10 @@ def _gate(request: Request) -> Optional[Response]:
 def _check_session(request: Request) -> Optional[Response]:
     sid = request.headers.get("mcp-session-id")
     if not sid:
+        logger.info("MCP request without a session id")
         return Response(status_code=400)
     if sid not in _sessions:
+        logger.info("MCP request for an unknown or expired session")
         return Response(status_code=404)
     return None
 
@@ -207,6 +218,7 @@ def _handle_initialize(req_id, params: dict) -> JSONResponse:
     client_info = params.get("clientInfo")
     client_name = client_info.get("name") if isinstance(client_info, dict) else None
     sid = _new_session(str(client_name)[:100] if client_name else None)
+    logger.info("MCP initialize: protocol %s (requested %s)", version, requested)
     return _rpc_result(
         req_id,
         {
@@ -230,22 +242,42 @@ async def _handle_tools_call(req_id, params: dict, db: AsyncSession, ctx: dict) 
     name = params.get("name")
     args = params.get("arguments") or {}
     if name not in TOOLS:
+        logger.info("MCP tools/call: unknown tool")
         return _rpc_error(req_id, -32602, f"Unknown tool: {name}")
     if not isinstance(args, dict):
+        logger.info("MCP tool %s: arguments not an object", name)
         return _rpc_error(req_id, -32602, "arguments must be an object")
     validation_error = validate_args(name, args)
     if validation_error:
+        logger.info("MCP tool %s: invalid arguments", name)
         return _rpc_error(req_id, -32602, validation_error)
     if TOOLS[name]["access"] != "read" and not get_mcp_write_enabled():
+        logger.info("MCP tool %s refused: agent writes are disabled", name)
         return _rpc_result(req_id, _tool_text_result(WRITE_DISABLED_MESSAGE, is_error=True))
+    started = time.monotonic()
     try:
         payload = await TOOLS[name]["handler"](db, args, ctx)
     except ToolError as exc:
+        logger.info("MCP tool %s -> tool_error in %.0fms", name, (time.monotonic() - started) * 1000)
         return _rpc_result(req_id, _tool_text_result(str(exc), is_error=True))
     except Exception:
-        logger.exception("MCP tool %s failed", name)
+        logger.exception("MCP tool %s failed after %.0fms", name, (time.monotonic() - started) * 1000)
         return _rpc_result(req_id, _tool_text_result("Internal error executing tool", is_error=True))
+    logger.info(
+        "MCP tool %s (%s) -> ok in %.0fms%s", name, TOOLS[name]["access"], (time.monotonic() - started) * 1000,
+        _result_summary(payload),
+    )
     return _rpc_result(req_id, _tool_text_result(payload))
+
+
+def _result_summary(payload) -> str:
+    """Shape of a tool result (counts only, never content)."""
+    if not isinstance(payload, dict):
+        return ""
+    parts = [f"{k}={len(v)}" for k, v in payload.items() if isinstance(v, list)]
+    if payload.get("next_cursor"):
+        parts.append("more=1")
+    return f" ({', '.join(parts)})" if parts else ""
 
 
 def _review_prompt_text(focus: Optional[str]) -> str:
@@ -291,6 +323,7 @@ async def mcp_delete(request: Request):
         return blocked
     sid = request.headers.get("mcp-session-id")
     if sid and _sessions.pop(sid, None) is not None:
+        logger.info("MCP session terminated by client (%d open)", len(_sessions))
         return JSONResponse({"status": "terminated"})
     return Response(status_code=404)
 
@@ -308,6 +341,7 @@ async def mcp_post(request: Request, db: AsyncSession = Depends(get_db)):
     try:
         body = json.loads(await request.body())
     except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.info("MCP request body is not valid JSON", exc_info=True)
         return _rpc_error(None, -32700, "Parse error")
 
     if isinstance(body, list):
@@ -347,4 +381,5 @@ async def mcp_post(request: Request, db: AsyncSession = Depends(get_db)):
     if method == "prompts/get":
         return _handle_prompts_get(req_id, params)
 
+    logger.info("MCP method not found: %s", method[:64])
     return _rpc_error(req_id, -32601, f"Method not found: {method}")

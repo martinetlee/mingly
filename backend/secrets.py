@@ -22,6 +22,7 @@ import binascii
 import json
 import logging
 import os
+import time
 from typing import Callable, List, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -116,10 +117,12 @@ def vault_status() -> str:
 def initialize_vault(password: str) -> None:
     """Create a new vault protected by *password*. Leaves vault unlocked."""
     global _fernet, _salt, _cache
+    started = time.monotonic()
     salt = os.urandom(16)
     fernet = Fernet(_derive_key(password, salt))
     _write(fernet, salt, {})
     _fernet, _salt, _cache = fernet, salt, {}
+    logger.info("Vault initialized in %.0fms", (time.monotonic() - started) * 1000)
     _notify(_unlock_listeners)
 
 
@@ -131,12 +134,19 @@ def unlock(password: str) -> bool:
     """
     global _fernet, _salt, _cache
     if not _VAULT_FILE.exists():
+        logger.warning("Vault unlock attempted but no vault file exists")
         return False
-    salt, ciphertext = _read_vault_file()
+    started = time.monotonic()
+    try:
+        salt, ciphertext = _read_vault_file()
+    except VaultCorruptError:
+        logger.error("Vault unlock failed: vault file is corrupt", exc_info=True)
+        raise
     f = Fernet(_derive_key(password, salt))
     try:
         plaintext = f.decrypt(ciphertext.encode())
     except InvalidToken:
+        logger.warning("Vault unlock failed: wrong password (%.0fms)", (time.monotonic() - started) * 1000)
         return False
     try:
         data = json.loads(plaintext)
@@ -144,8 +154,10 @@ def unlock(password: str) -> bool:
             raise ValueError("vault payload is not an object")
     except ValueError as exc:
         # The MAC verified, so the password is right but the payload is bad.
+        logger.error("Vault unlock failed: decrypted payload is unreadable (%s)", type(exc).__name__)
         raise VaultCorruptError(f"Vault contents are unreadable: {exc}") from exc
     _fernet, _salt, _cache = f, salt, data
+    logger.info("Vault unlocked: %d secret(s) in %.0fms", len(data), (time.monotonic() - started) * 1000)
     _notify(_unlock_listeners)
     return True
 
@@ -154,15 +166,19 @@ def lock() -> None:
     """Forget the key and decrypted secrets, then notify lock listeners
     (which revoke session tokens, close WebSockets and MCP sessions)."""
     global _fernet, _salt, _cache
+    was_unlocked = _cache is not None
     _fernet = _salt = _cache = None
+    logger.info("Vault locked (was %s)", "unlocked" if was_unlocked else "already locked")
     _notify(_lock_listeners)
 
 
 def reset_vault() -> None:
     """Delete the vault file and clear in-memory state (lost data warning)."""
+    logger.warning("Vault reset requested: deleting the vault file")
     lock()
     if _VAULT_FILE.exists():
         _VAULT_FILE.unlink()
+        logger.warning("Vault file deleted")
 
 
 # ── Secret access (requires unlocked vault) ───────────────────────────────────
@@ -178,13 +194,20 @@ def _commit(data: dict) -> None:
     in-memory cache consistent with the file on disk."""
     global _cache
     if _fernet is None or _cache is None or _salt is None:
+        logger.warning("Vault write refused: vault is locked")
         raise RuntimeError("Vault is locked")
-    _write(_fernet, _salt, data)
+    try:
+        _write(_fernet, _salt, data)
+    except Exception:
+        logger.error("Vault write failed (%d secret(s) pending)", len(data), exc_info=True)
+        raise
     _cache = data
+    logger.debug("Vault saved: %d secret(s)", len(data))
 
 
 def save_secret(key: str, value: str) -> None:
     if _cache is None:
+        logger.warning("save_secret refused: vault is locked")
         raise RuntimeError("Vault is locked — call unlock() first")
     data = dict(_cache)
     data[key] = value

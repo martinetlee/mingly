@@ -378,6 +378,7 @@ def _sc_eval(node: ast.AST, output: dict) -> Any:
                 if not fn(left, right):
                     return False
             except TypeError:
+                logger.debug("Short-circuit comparison of incompatible types is false")
                 return False  # e.g. null < 0.5
             left = right
         return True
@@ -763,6 +764,7 @@ async def execute_pipeline(
     try:
         predecessors, layers = validate_pipeline(nodes, edges, output_node_id)
     except ValueError as e:
+        logger.warning("Scam pipeline validation failed: %s", e)
         return _failed_result(trace, t0, f"Pipeline validation failed: {e}")
 
     # --- Step 3: Execute layers ---
@@ -876,4 +878,5 @@ def _clamp01(value: Any) -> float:
     try:
         return max(0.0, min(1.0, float(value)))
     except (TypeError, ValueError):
+        logger.debug("Non-numeric score %s clamped to 0", type(value).__name__)
         return 0.0

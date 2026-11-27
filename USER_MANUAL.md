@@ -309,6 +309,12 @@ Tag yourself with organizations you belong to. The LLM uses this to identify you
 ### Tags
 Create and manage reusable tags for organizing chats. Each tag has a name, color, and optional category. Tags can be assigned to chats from the chat info panel, with AI-powered suggestions.
 
+### Developer Mode
+On by default. Mingly writes detailed logs and, every 5 minutes, a health line for each connected account: its state, when it last stored a message, and whether its background loops are still running. Warnings and errors are always logged, even with Developer Mode off. Logs contain ids, counts and timings only, never message text, addresses, phone numbers or keys.
+
+- **Log folder**: `~/Library/Application Support/Mingly/logs/` (`mingly.log`, rotated at 20 MB, 10 files kept; `crash.log` for hard crashes). **Show in Finder** opens it.
+- **Capture diagnostics**: snapshots every background task (the exact line each one is waiting on) and each account's health. Use it when something stops syncing without an error. The snapshot is also saved to the log.
+
 ---
 
 ## Keyboard Shortcuts

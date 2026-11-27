@@ -226,6 +226,14 @@ class Connector(ABC):
     @abstractmethod
     def status(self) -> ConnectorStatus: ...
 
+    def diagnostics(self) -> dict[str, Any]:
+        """Liveness details for the Developer Mode heartbeat
+        (``backend.diagnostics``): what ``status()`` can't show, e.g. when
+        the channel last delivered anything and whether its background loops
+        are still running. Ids, counts, ages and states only — never content
+        or credentials. Must be cheap and never raise. Default: nothing."""
+        return {}
+
     @abstractmethod
     async def begin_auth(self, params: dict[str, Any]) -> AuthStep: ...
 

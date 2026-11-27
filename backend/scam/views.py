@@ -7,6 +7,7 @@ Filters use the stored ``effective_is_scam`` / ``scam_status``
 ``InvalidRequest`` (400); missing rows ``NotFound`` (404).
 """
 
+import logging
 import json
 from datetime import datetime
 from typing import Optional
@@ -23,6 +24,8 @@ from backend.scam.verdict import FLAG_ACTIVE, not_pending_condition, scanned_con
 from backend.serialization import iso_utc
 from backend.serializers import scam_fields
 from backend.scam.cloud_payloads import telegram_flag_condition, telegram_message_condition
+
+logger = logging.getLogger(__name__)
 
 
 def _flag_dict(f: ScamFlag, person_id: Optional[int], info: dict) -> dict:
@@ -161,6 +164,7 @@ def _pipeline_input(trace_json: Optional[str]) -> Optional[str]:
     try:
         trace = json.loads(trace_json)
     except (ValueError, TypeError):
+        logger.debug("Unparseable scam trace JSON", exc_info=True)
         return None
     if trace.get("input"):
         return trace["input"]

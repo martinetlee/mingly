@@ -5,6 +5,7 @@ person). Connectors go through ``backend.people.identities.upsert_identity``,
 which adds cross-channel linking on top.
 """
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.db.models import ContactPoint, Identity, Person, PersonMerge, PersonNote, PersonPosition
 from backend import prefs
 from backend.db.database import Base
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PROFILE_FIELDS", "IdentityChange", "normalize_phone", "normalize_email", "store_identity",
@@ -50,6 +53,7 @@ def normalize_phone(raw: Optional[str], region: Optional[str] = None) -> Optiona
     try:
         number = phonenumbers.parse(text, region)
     except phonenumbers.NumberParseException:
+        logger.debug("Phone number not parseable; not normalized")
         return None
     if not phonenumbers.is_possible_number(number):
         return None

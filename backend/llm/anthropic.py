@@ -12,6 +12,7 @@ and choose their own thinking depth.
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 
@@ -26,6 +27,8 @@ from backend.llm.base import (
     StreamDelta,
     ToolCall,
 )
+
+logger = logging.getLogger(__name__)
 
 API_KEY_SECRET = "anthropic_api_key"
 
@@ -137,7 +140,7 @@ class AnthropicProvider(BaseLLMProvider):
             try:
                 await self._client.close()
             except Exception:
-                pass
+                logger.debug("Anthropic client close failed", exc_info=True)
         self._client = None
 
     def _map_error(self, exc: Exception) -> LLMError:
@@ -165,6 +168,30 @@ class AnthropicProvider(BaseLLMProvider):
         return params
 
     async def complete(
+        self,
+        messages: list[ChatMessage],
+        *,
+        max_tokens: int = 1024,
+        temperature: float = 0.3,
+        tools: Optional[list] = None,
+    ) -> CompletionResponse:
+        return await self._logged_complete(
+            self._complete(messages, max_tokens=max_tokens, temperature=temperature, tools=tools),
+            len(messages), len(tools or []),
+        )
+
+    def stream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        max_tokens: int = 1024,
+        temperature: float = 0.3,
+    ) -> AsyncIterator[StreamDelta]:
+        return self._logged_stream(
+            self._stream(messages, max_tokens=max_tokens, temperature=temperature), len(messages),
+        )
+
+    async def _complete(
         self,
         messages: list[ChatMessage],
         *,
@@ -204,7 +231,7 @@ class AnthropicProvider(BaseLLMProvider):
             provider_content=blocks,
         )
 
-    async def stream(
+    async def _stream(
         self,
         messages: list[ChatMessage],
         *,
@@ -236,4 +263,6 @@ class AnthropicProvider(BaseLLMProvider):
             await client.models.retrieve(self.model)
             return True
         except Exception:
+            logger.debug("LLM health check failed provider=%s instance=%s model=%s",
+                         self.provider_name, self.instance_name, self.model, exc_info=True)
             return False

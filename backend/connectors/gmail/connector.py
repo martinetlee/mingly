@@ -22,6 +22,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -100,6 +101,7 @@ def backfill_days() -> int:
     try:
         days = int(get_pref("gmail_backfill_days", DEFAULT_BACKFILL_DAYS))
     except (TypeError, ValueError):
+        logger.warning("Pref gmail_backfill_days is not a number; using %d", DEFAULT_BACKFILL_DAYS)
         days = DEFAULT_BACKFILL_DAYS
     return max(1, min(days, 3650))
 
@@ -127,6 +129,12 @@ class GmailConnector(Connector):
         self._sem: LoopLocal[asyncio.Semaphore] = LoopLocal(lambda: asyncio.Semaphore(FETCH_CONCURRENCY))
         self.calendar: Optional[CalendarSync] = None
         self._calendar_task: Optional[asyncio.Task] = None
+        # Liveness for diagnostics() (monotonic timestamps; no content)
+        self._last_poll_at: Optional[float] = None
+        self._last_poll_ok: Optional[bool] = None
+        self._last_error_kind: Optional[str] = None
+        self._consecutive_failures = 0
+        self._last_history_id: Optional[str] = None
 
     # -- status ----------------------------------------------------------------------
 
@@ -155,9 +163,32 @@ class GmailConnector(Connector):
         d["label"] = self._self_email
         return d
 
+    def diagnostics(self) -> dict[str, Any]:
+        try:
+            now = time.monotonic()
+            cal = self.calendar
+            cal_at = cal.last_sync_mono if cal is not None else None
+            return {
+                "last_poll_at_age_s": round(now - self._last_poll_at, 1) if self._last_poll_at is not None else None,
+                "last_poll_ok": self._last_poll_ok,
+                "last_error_kind": self._last_error_kind,
+                "poll_task_running": self._task is not None and not self._task.done(),
+                "consecutive_failures": self._consecutive_failures,
+                "history_id": self._last_history_id,
+                "calendar_task_running": self._calendar_task is not None and not self._calendar_task.done(),
+                "calendar_last_sync_age_s": round(now - cal_at, 1) if cal_at is not None else None,
+                "calendar_last_sync_ok": cal.last_sync_ok if cal is not None else None,
+                "calendar_consecutive_failures": cal.consecutive_failures if cal is not None else None,
+                "open_flows": len(self._flows),
+            }
+        except Exception as e:
+            return {"diagnostics_error": repr(e)}
+
     async def _set_state(self, state: str, error: Optional[str] = None) -> None:
         if (state, error) == (self._state, self._error):
             return
+        log = logger.info if state not in ("error", "unauthorized") else logger.warning
+        log("Gmail account %s state %s -> %s%s", self.account_id, self._state, state, f" ({error})" if error else "")
         self._state, self._error = state, error
         await ws_manager.broadcast({
             "type": "connector_status", "channel": self.channel, "account_key": self.account_key,
@@ -175,17 +206,21 @@ class GmailConnector(Connector):
         """Start under the lifecycle lock; spawns nothing when a stop was
         requested after the start (``generation``) was."""
         if self._stop_generation != generation:
+            logger.debug("Gmail account %s start skipped: stop requested meanwhile", self.account_id)
             return False
         if self._task is not None and not self._task.done():
+            logger.debug("Gmail account %s already running", self.account_id)
             return True
         creds = oauth.Credentials.load(self.account_id) if self.account_id is not None else None
         if creds is None or not creds.refresh_token:
+            logger.info("Gmail account %s has no stored refresh token; not starting", self.account_id)
             await self._set_state("unauthorized")
             return False
 
         async with AsyncSessionLocal() as db:
             acc = await crud.get_account(db, self.account_id)
         if self._stop_generation != generation:
+            logger.debug("Gmail account %s start skipped: stop requested meanwhile", self.account_id)
             return False
         if acc is None:
             await self._set_state("error", "Account no longer exists")
@@ -197,6 +232,7 @@ class GmailConnector(Connector):
         self._task = spawn(self._run(), name=f"gmail_sync:{self.account_id}")
         self.calendar = CalendarSync(self.account_id, self._api)
         self._calendar_task = spawn(self.calendar.run(), name=f"gcal_sync:{self.account_id}")
+        logger.info("Gmail account %s started (mail + calendar loops)", self.account_id)
         return True
 
     async def stop(self) -> None:
@@ -210,22 +246,27 @@ class GmailConnector(Connector):
                 task.cancel()
                 try:
                     await task
-                except (asyncio.CancelledError, Exception):
+                except asyncio.CancelledError:
                     pass
+                except Exception:
+                    logger.debug("Gmail account %s: loop raised while stopping", self.account_id, exc_info=True)
         self._task = self._calendar_task = None
         self.calendar = None
         if self._api is not None:
             await self._api.close()
             self._api = None
         await self._set_state("stopped")
+        logger.info("Gmail account %s stopped", self.account_id)
 
     async def restart(self) -> None:
+        logger.info("Gmail account %s restarting", self.account_id)
         generation = self._stop_generation
         async with self._lifecycle():
             await self._stop_locked()
             await self._start_locked(generation)
 
     async def sync_now(self) -> None:
+        logger.debug("Gmail account %s: sync requested now", self.account_id)
         if self._wake is not None:
             self._wake.set()
         if self.calendar is not None:
@@ -238,12 +279,15 @@ class GmailConnector(Connector):
         await self._forget(keep_client=False)
 
     async def _forget(self, *, keep_client: bool) -> None:
+        logger.info("Gmail account %s signing out (keep_client=%s)", self.account_id, keep_client)
         await self.stop()
         if self.account_id is None:
             return
         creds = oauth.Credentials.load(self.account_id)
         if creds is not None and creds.refresh_token:
             await oauth.revoke(creds.refresh_token)
+        else:
+            logger.debug("Gmail account %s: no refresh token to revoke", self.account_id)
         oauth.forget(self.account_id, keep_client=keep_client)
         await self._set_state("unauthorized")
 
@@ -317,6 +361,9 @@ class GmailConnector(Connector):
     async def begin_auth(self, params: dict[str, Any]) -> AuthStep:
         flow_id = secrets.token_urlsafe(16)
         clients = await self._saved_clients()
+        logger.info(
+            "Gmail sign-in flow %s begun for account %s (%d saved client(s))", flow_id, self.account_id, len(clients),
+        )
         if clients:
             self._flows[flow_id] = "choose"
             return self._choice_step(flow_id, clients)
@@ -326,7 +373,9 @@ class GmailConnector(Connector):
     async def continue_auth(self, flow_id: str, data: dict[str, Any]) -> AuthStep:
         stage = self._flows.get(flow_id)
         if stage is None:
+            logger.info("Gmail sign-in flow %s unknown/expired", flow_id)
             raise AuthFlowError("Unknown or expired sign-in flow")
+        logger.debug("Gmail sign-in flow %s continue at stage %s", flow_id, stage)
         if stage == "choose":
             choice = str(data.get("client") or "").strip()
             if choice == NEW_CLIENT:
@@ -336,6 +385,7 @@ class GmailConnector(Connector):
             holder = next((h for h, _, _ in clients if str(h) == choice), None)
             saved = oauth.Credentials.load(holder) if holder is not None else None
             if saved is None:
+                logger.info("Gmail sign-in flow %s: chosen saved client no longer in vault", flow_id)
                 return self._choice_step(flow_id, clients, "That client is no longer saved. Choose another.")
             self._flows[flow_id] = "browser"
             return self._browser_step(oauth.start(flow_id, saved.client_id, saved.client_secret))
@@ -343,6 +393,7 @@ class GmailConnector(Connector):
             client_id = str(data.get("client_id") or "").strip()
             client_secret = str(data.get("client_secret") or "").strip()
             if not client_id or not client_secret:
+                logger.debug("Gmail sign-in flow %s: client id/secret missing", flow_id)
                 return self._fields_step(flow_id, "Enter both the client ID and the client secret.")
             self._flows[flow_id] = "browser"
             return self._browser_step(oauth.start(flow_id, client_id, client_secret))
@@ -350,6 +401,7 @@ class GmailConnector(Connector):
         pending = oauth.by_flow(flow_id)
         if pending is None:
             self._flows.pop(flow_id, None)
+            logger.info("Gmail sign-in flow %s: browser sign-in expired", flow_id)
             return AuthStep(flow_id=flow_id, kind="error", title="Sign-in expired",
                             message="The browser sign-in took too long. Start again.")
         if not pending.finished:
@@ -357,17 +409,20 @@ class GmailConnector(Connector):
         oauth.discard(pending)
         self._flows.pop(flow_id, None)
         if pending.error:
+            logger.warning("Gmail sign-in flow %s: Google returned an error at consent/exchange", flow_id)
             return AuthStep(flow_id=flow_id, kind="error", title="Google sign-in failed", message=pending.error)
         try:
             email = await self._finish_sign_in(pending)
         except Exception as e:
-            logger.warning("Gmail sign-in could not be completed: %r", e)
+            logger.warning("Gmail sign-in flow %s could not be completed: %s", flow_id, type(e).__name__, exc_info=True)
             return AuthStep(flow_id=flow_id, kind="error", title="Google sign-in failed", message=str(e))
+        logger.info("Gmail sign-in flow %s done: account %s", flow_id, self.account_id)
         return AuthStep(flow_id=flow_id, kind="done", title="Gmail connected", message=f"Signed in as {email}")
 
     async def abandon_flow(self, flow_id: str, *, stop: bool = False) -> None:
-        self._flows.pop(flow_id, None)
+        stage = self._flows.pop(flow_id, None)
         pending = oauth.by_flow(flow_id)
+        logger.info("Gmail sign-in flow %s abandoned (stage=%s, browser pending=%s)", flow_id, stage, pending is not None)
         if pending is not None:
             oauth.discard(pending)  # a late browser callback then finds nothing to complete
 
@@ -417,46 +472,76 @@ class GmailConnector(Connector):
         """Re-auth of a running account (or the same mailbox added again):
         pick up the new grant. (A brand-new account is registered and started
         by the manager instead.)"""
+        logger.info("Gmail account %s re-authorized; restarting", self.account_id)
         await self.restart()
 
     # -- sync loop ---------------------------------------------------------------------------
 
     async def _run(self) -> None:
         failures = 0
+        logger.info("Gmail account %s sync loop started", self.account_id)
         while True:
+            t0 = time.monotonic()
+            kind = "?"
             try:
                 state = await self._load_sync_state()
                 if not state.get("history_id"):
+                    kind = "backfill"
                     if not failures:  # while backing off, keep showing the error
                         await self._set_state("syncing")
                     await self._backfill(backfill_days())
                 else:
+                    kind = "incremental"
                     await self._incremental(state)
                 failures = 0
+                self._last_poll_ok, self._last_error_kind = True, None
                 await self._set_state("ready")
                 delay = POLL_INTERVAL
+                logger.debug(
+                    "Gmail account %s %s cycle ok in %.2fs; next in %.0fs",
+                    self.account_id, kind, time.monotonic() - t0, delay,
+                )
             except asyncio.CancelledError:
+                logger.info("Gmail account %s sync loop cancelled", self.account_id)
                 raise
             except GmailAuthError as e:
+                self._last_poll_ok, self._last_error_kind = False, "auth"
+                self._last_poll_at = time.monotonic()
+                logger.warning(
+                    "Gmail account %s %s cycle: authorization lost (status=%s); loop exits until re-auth",
+                    self.account_id, kind, getattr(e, "status", None),
+                )
                 await self._set_state("unauthorized", f"Sign in again: {e}")
                 return
             except GmailError as e:
                 failures += 1
                 delay = min(e.retry_after or BACKOFF_BASE * 2 ** (failures - 1), BACKOFF_MAX)
+                self._last_poll_ok, self._last_error_kind = False, f"http_{e.status}" if e.status else "gmail"
+                logger.warning(
+                    "Gmail account %s %s cycle failed after %.2fs: status=%s retryable=%s retry_after=%s; "
+                    "failure #%d, backing off %.0fs",
+                    self.account_id, kind, time.monotonic() - t0, e.status, e.retryable, e.retry_after,
+                    failures, delay,
+                )
                 await self._set_state("reconnecting" if e.retryable else "error", str(e))
             except Exception as e:
-                logger.exception("Gmail sync failed for account %s", self.account_id)
+                logger.exception("Gmail sync failed for account %s (%s cycle)", self.account_id, kind)
                 failures += 1
                 delay = min(BACKOFF_BASE * 2 ** (failures - 1), BACKOFF_MAX)
+                self._last_poll_ok, self._last_error_kind = False, type(e).__name__
+                logger.info("Gmail account %s failure #%d, backing off %.0fs", self.account_id, failures, delay)
                 await self._set_state("error", str(e) or type(e).__name__)
+            self._last_poll_at = time.monotonic()
+            self._consecutive_failures = failures
             await self._sleep(delay)
 
     async def _sleep(self, seconds: float) -> None:
         assert self._wake is not None
         try:
             await asyncio.wait_for(self._wake.wait(), timeout=seconds)
+            logger.debug("Gmail account %s woken early", self.account_id)
         except asyncio.TimeoutError:
-            pass
+            pass  # the normal poll interval elapsed
         self._wake.clear()
 
     async def _load_sync_state(self) -> dict:
@@ -477,6 +562,7 @@ class GmailConnector(Connector):
         labels = await self._require_api().labels()
         self._label_names = {l["id"]: l.get("name") or l["id"] for l in labels if l.get("type") == "user"}
         self._labels_at = now
+        logger.debug("Gmail account %s: %d labels (%d user)", self.account_id, len(labels), len(self._label_names))
 
     async def _backfill(self, days: int) -> None:
         """Pull every thread of the last ``days`` days, one ``threads.list``
@@ -491,6 +577,7 @@ class GmailConnector(Connector):
         await self._refresh_labels(force=True)
         progress = (await self._load_sync_state()).get("backfill")
         resuming = isinstance(progress, dict) and progress.get("days") == days and bool(progress.get("history_id"))
+        t0 = time.monotonic()
         if resuming:
             assert isinstance(progress, dict)
             history_id = str(progress["history_id"])
@@ -499,6 +586,11 @@ class GmailConnector(Connector):
         else:
             history_id, page, seen = str(profile["historyId"]), None, 0
             await self._save_sync_state(backfill={"history_id": history_id, "days": days, "page_token": None, "seen": 0})
+        logger.info(
+            "Gmail account %s backfill %s: %d days, history_id=%s, %d thread(s) already seen",
+            self.account_id, "resuming" if resuming else "starting", days, history_id, seen,
+        )
+        pages = total_failed = 0
         while seen < MAX_BACKFILL_THREADS:
             try:
                 resp = await api.list_threads(f"newer_than:{days}d", page)
@@ -510,9 +602,17 @@ class GmailConnector(Connector):
                 history_id, page, seen, resuming = str((await api.profile())["historyId"]), None, 0, False
                 continue
             ids = [t["id"] for t in resp.get("threads") or []][: MAX_BACKFILL_THREADS - seen]
+            tp = time.monotonic()
             failed = await self._sync_threads(ids)
             seen += len(ids)
+            pages += 1
+            total_failed += len(failed)
             page = resp.get("nextPageToken")
+            logger.debug(
+                "Gmail account %s backfill page %d: %d thread(s) (%d failed) in %.2fs; seen %d/%d; more=%s",
+                self.account_id, pages, len(ids), len(failed), time.monotonic() - tp, seen, MAX_BACKFILL_THREADS,
+                bool(page),
+            )
             previous = _failed_threads(await self._load_sync_state())
             await self._save_sync_state(
                 failed_threads=_next_failures(previous, set(ids), failed),
@@ -523,6 +623,12 @@ class GmailConnector(Connector):
         await self._save_sync_state(
             history_id=history_id, last_sync_at=datetime.utcnow().isoformat(), backfill=None,
         )
+        self._last_history_id = history_id
+        logger.info(
+            "Gmail account %s backfill done in %.2fs: %d page(s), %d thread(s), %d failed; history_id=%s%s",
+            self.account_id, time.monotonic() - t0, pages, seen, total_failed, history_id,
+            " (thread cap reached)" if seen >= MAX_BACKFILL_THREADS else "",
+        )
 
     async def _incremental(self, state: dict) -> None:
         api = self._require_api()
@@ -531,9 +637,12 @@ class GmailConnector(Connector):
         deleted: dict[str, set] = {}
         latest = start
         page: Optional[str] = None
+        t0 = time.monotonic()
+        pages = 0
         try:
             while True:
                 resp = await api.history(start, page)
+                pages += 1
                 for h in resp.get("history") or []:
                     for x in h.get("messagesAdded") or []:
                         m = x.get("message") or {}
@@ -549,13 +658,15 @@ class GmailConnector(Connector):
                 if not page:
                     break
         except GmailNotFound:
+            logger.info("Gmail account %s: history_id %s no longer valid (404)", self.account_id, start)
             await self._resync(state)
             return
         await self._refresh_labels()
         previous = _failed_threads(state)
         touched = [t for t in set(added) | set(deleted) if t]
         failed: set = set()
-        for tid in touched + [t for t in previous if t not in added and t not in deleted]:
+        retries = [t for t in previous if t not in added and t not in deleted]
+        for tid in touched + retries:
             if not await self._sync_thread_isolated(tid, realtime_ids=frozenset(added.get(tid) or ())):
                 failed.add(tid)
             if deleted.get(tid):
@@ -563,6 +674,16 @@ class GmailConnector(Connector):
         await self._save_sync_state(
             history_id=latest, last_sync_at=datetime.utcnow().isoformat(),
             failed_threads=_next_failures(previous, set(touched) | set(previous), failed),
+        )
+        self._last_history_id = latest
+        n_added = sum(len({m for m in ms if m}) for ms in added.values())
+        n_deleted = sum(len({m for m in ms if m}) for ms in deleted.values())
+        log = logger.info if (touched or failed) else logger.debug
+        log(
+            "Gmail account %s poll in %.2fs: history %s -> %s (advanced=%s, %d page(s)); %d thread(s) touched, "
+            "%d message(s) added, %d deleted, %d retried, %d failed",
+            self.account_id, time.monotonic() - t0, start, latest, latest != start, pages, len(touched),
+            n_added, n_deleted, len(retries), len(failed),
         )
 
     async def _resync(self, state: dict) -> None:
@@ -573,7 +694,7 @@ class GmailConnector(Connector):
             last = datetime.fromisoformat(state.get("last_sync_at") or "")
             days = max(1, min(days, (datetime.utcnow() - last).days + 2))
         except ValueError:
-            pass
+            logger.debug("Gmail account %s: no usable last_sync_at; using full backfill window", self.account_id)
         logger.info("Gmail history expired for account %s; re-syncing %d days", self.account_id, days)
         await self._backfill(days)
 
@@ -584,6 +705,10 @@ class GmailConnector(Connector):
         results = await asyncio.gather(*(self._sync_thread_isolated(t) for t in thread_ids), return_exceptions=True)
         errors = [r for r in results if isinstance(r, BaseException)]
         if errors:
+            logger.info(
+                "Gmail account %s: %d of %d thread fetch(es) raised (%s); failing the pass",
+                self.account_id, len(errors), len(thread_ids), sorted({type(e).__name__ for e in errors}),
+            )
             raise next((e for e in errors if isinstance(e, GmailAuthError)), errors[0])
         return {t for t, ok in zip(thread_ids, results) if not ok}
 
@@ -599,7 +724,10 @@ class GmailConnector(Connector):
         except GmailError as e:
             if e.retryable:
                 raise
-            logger.warning("Gmail thread %s of account %s skipped: %s", thread_id, self.account_id, e)
+            logger.warning(
+                "Gmail thread %s of account %s skipped: status=%s %s", thread_id, self.account_id, e.status,
+                type(e).__name__,
+            )
         except Exception:
             logger.exception("Gmail thread %s of account %s could not be stored", thread_id, self.account_id)
         return False
@@ -619,9 +747,11 @@ class GmailConnector(Connector):
             else:
                 thread = await self._require_api().get_thread(thread_id)
         except GmailNotFound:
+            logger.debug("Gmail account %s: thread %s not found (deleted)", self.account_id, thread_id)
             return None
         conv, msgs = self.normalize_thread(thread)
         if conv is None:
+            logger.debug("Gmail account %s: thread %s has no storable messages (drafts/chat only)", self.account_id, thread_id)
             return None
         live = [m for m in msgs if m.external_id in realtime_ids]
         rest = [m for m in msgs if m.external_id not in realtime_ids]
@@ -630,6 +760,10 @@ class GmailConnector(Connector):
             res = await ingest(self.account_id, self.channel, conv, rest, source="backfill")
         if live:
             res = await ingest(self.account_id, self.channel, conv, live, source="realtime")
+        logger.debug(
+            "Gmail account %s: thread %s stored as conversation %s (%d message(s), %d realtime)",
+            self.account_id, thread_id, getattr(res, "conversation_id", None), len(msgs), len(live),
+        )
         return res.conversation_id
 
     def _is_self(self, email: str) -> bool:
@@ -733,6 +867,10 @@ class GmailConnector(Connector):
     async def modify_thread(self, conversation: Any, *, add: list[str] = (), remove: list[str] = ()) -> None:
         """Change a thread's labels at Gmail (archive = remove INBOX, read =
         remove UNREAD) and re-sync it so the conversation reflects them."""
+        logger.info(
+            "Gmail account %s: modify conversation %s labels +%s -%s", self.account_id, conversation.id,
+            list(add), list(remove),
+        )
         await self._require_api().modify_thread(conversation.external_id, list(add), list(remove))
         await self._sync_thread(conversation.external_id)
 
@@ -748,12 +886,17 @@ class GmailConnector(Connector):
             attachments=[mime.OutgoingAttachment(f.path, f.filename, f.mime_type) for f in draft.files],
         )
         sent = await self._require_api().send(raw, None)
+        logger.info(
+            "Gmail account %s: sent new thread %s message %s (%d to, %d cc, %d file(s))",
+            self.account_id, sent.get("threadId"), sent.get("id"), len(to), len(cc), len(draft.files),
+        )
         return await self._store_sent(sent, str(sent.get("threadId") or ""))
 
     async def _store_sent(self, sent: dict, thread_id: str) -> "tuple[int, list[int]]":
 
         conv_id = await self._sync_thread(thread_id)
         if conv_id is None:
+            logger.warning("Gmail account %s: sent message %s could not be loaded back", self.account_id, sent.get("id"))
             raise ValueError("The message was sent but could not be loaded back")
         async with AsyncSessionLocal() as db:
             ids = await crud.message_ids_by_external(db, conv_id, [str(sent["id"])])
@@ -810,6 +953,10 @@ class GmailConnector(Connector):
             attachments=[mime.OutgoingAttachment(f.path, f.filename, f.mime_type) for f in draft.files],
         )
         sent = await api.send(raw, conversation.external_id if target is not None else None)
+        logger.info(
+            "Gmail account %s: sent reply in conversation %s, message %s (%d to, %d cc, %d file(s))",
+            self.account_id, conversation.id, sent.get("id"), len(to), len(cc), len(draft.files),
+        )
         _, ids = await self._store_sent(sent, str(sent.get("threadId") or conversation.external_id))
         return ids
 
@@ -824,11 +971,15 @@ class GmailConnector(Connector):
             except GmailError as e:
                 if e.retryable:
                     raise
+                logger.info(
+                    "Gmail attachment %s: id lookup failed (status=%s); re-finding part", attachment.id, e.status,
+                )
         if data is None:
             # Gmail re-issues attachment ids; find the part again by its id.
             try:
                 full = await api.get_message(message.external_id)
             except GmailNotFound:
+                logger.info("Gmail attachment %s: message %s no longer exists", attachment.id, message.id)
                 raise MediaNotFound("The email no longer exists")
             part = mime.find_part(full.get("payload") or {}, part_id)
             body = (part or {}).get("body") or {}
@@ -837,6 +988,7 @@ class GmailConnector(Connector):
             elif body.get("attachmentId"):
                 data = mime.b64url_decode((await api.get_attachment(message.external_id, body["attachmentId"]))["data"])
             else:
+                logger.info("Gmail attachment %s: part %s no longer exists", attachment.id, part_id)
                 raise MediaNotFound("The attachment no longer exists")
 
         rel = f"media/{conversation.id}/{attachment.id}{_extension(attachment.filename, attachment.mime_type)}"
@@ -845,6 +997,7 @@ class GmailConnector(Connector):
             await db.execute(update(MessageAttachment).where(MessageAttachment.id == attachment.id)
                              .values(size=len(data)))
             await crud.set_attachment_local_path(db, attachment.id, rel)
+        logger.debug("Gmail attachment %s stored (%d bytes)", attachment.id, len(data))
         return rel
 
 

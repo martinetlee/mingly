@@ -25,6 +25,7 @@ from backend.api import (
     intelligence, llm, mcp, media, organizations, people, person_notes, scam, search, session, settings, tags,
     telegram, translate, workspaces,
 )
+from backend.api.request_log import RequestLogMiddleware, route_label
 from backend.api.dependencies import HostOriginMiddleware, require_session_token, require_shield, validate_ws_origin
 from backend.sessions import is_valid_session_token
 
@@ -73,7 +74,7 @@ async def _domain_error_handler(_request: Request, exc: DomainError) -> JSONResp
 
 
 async def _vault_corrupt_handler(_request: Request, exc: vault.VaultCorruptError) -> JSONResponse:
-    logger.error("Vault is corrupt: %s", exc)
+    logger.error("Vault is corrupt (%s %s)", _request.method, route_label(_request.scope), exc_info=exc)
     return JSONResponse(
         status_code=409,
         content={
@@ -83,8 +84,11 @@ async def _vault_corrupt_handler(_request: Request, exc: vault.VaultCorruptError
     )
 
 
-async def _unhandled_error_handler(_request: Request, exc: Exception) -> JSONResponse:
-    logger.error("Unhandled error", exc_info=exc)
+async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error(
+        "Unhandled error in %s %s: %s", request.method, route_label(request.scope), type(exc).__name__,
+        exc_info=exc,
+    )
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
@@ -95,11 +99,14 @@ async def _lifespan(app: FastAPI):
     shutdown handlers and disposes the DB engine."""
     from backend.db.database import dispose_db
 
+    logger.info("App startup: running startup handlers")
     await app.router.startup()
     instance.mark_ready()
+    logger.info("App ready")
     try:
         yield
     finally:
+        logger.info("App shutdown: closing %d WebSocket(s)", len(ws_manager.connections))
         instance.mark_not_ready()
         await ws_manager.close_all(code=1001, reason="Server shutting down")
         try:
@@ -209,12 +216,14 @@ def create_app() -> FastAPI:
         # Validate Origin header to prevent cross-origin WebSocket hijacking
         # (also enforced by HostOriginMiddleware).
         if not validate_ws_origin(websocket):
+            logger.warning("WebSocket rejected: origin not allowed")
             await websocket.close(code=4003, reason="Origin not allowed")
             return
 
         # Validate session token (passed as query param since WS can't use headers).
         # The manager remembers it so revoking/expiring the token closes the socket.
         if not is_valid_session_token(token):
+            logger.info("WebSocket rejected: invalid or missing session token")
             await websocket.close(code=4001, reason="Invalid or missing session token")
             return
 
@@ -222,8 +231,9 @@ def create_app() -> FastAPI:
         try:
             while True:
                 await websocket.receive_text()  # keep-alive
-        except Exception:
-            pass  # client went away, or the server closed the socket
+        except Exception as exc:
+            # Client went away, or the server closed the socket.
+            logger.debug("WebSocket receive loop ended: %s", type(exc).__name__)
         finally:
             ws_manager.disconnect(websocket)
 
@@ -263,6 +273,11 @@ def create_app() -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
+
+    # Every HTTP request's method / route / status / duration (no query,
+    # headers or bodies). Inside HostOriginMiddleware, so rejected foreign
+    # requests are not logged per-request (that middleware logs them).
+    app.add_middleware(RequestLogMiddleware)
 
     # Outermost: reject non-loopback Host (DNS rebinding) and foreign Origins.
     app.add_middleware(HostOriginMiddleware)

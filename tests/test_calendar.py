@@ -25,6 +25,23 @@ from tests import factories as f
 from tests.llm_fakes import FakeProvider, patch_briefing_env, seed_chat, seed_msg
 from backend.people import identities as person_identities
 
+
+# The fixtures' events are dated around mid-October 2026 and the sync pulls a
+# window around "now" (WINDOW_PAST_DAYS), so the sync's clock is pinned to
+# match them; with the real clock these tests break as the calendar moves on.
+FIXED_NOW = datetime(2026, 10, 15, 12, 0)
+
+
+class _PinnedClock(datetime):
+    @classmethod
+    def utcnow(cls):
+        return cls(FIXED_NOW.year, FIXED_NOW.month, FIXED_NOW.day, FIXED_NOW.hour, FIXED_NOW.minute)
+
+
+@pytest.fixture(autouse=True)
+def _pinned_calendar_clock(monkeypatch):
+    monkeypatch.setattr(calendar_sync, "datetime", _PinnedClock)
+
 ME = "me@example.com"
 
 
@@ -160,8 +177,8 @@ async def test_first_sync_pages_window_and_stores_sync_token_next_to_mail_state(
     assert first[0] == "primary" and first[1]["singleEvents"] == "true" and "syncToken" not in first[1]
     t_min = datetime.strptime(first[1]["timeMin"], "%Y-%m-%dT%H:%M:%SZ")
     t_max = datetime.strptime(first[1]["timeMax"], "%Y-%m-%dT%H:%M:%SZ")
-    assert abs((datetime.utcnow() - t_min) - timedelta(days=30)) < timedelta(minutes=1)
-    assert abs((t_max - datetime.utcnow()) - timedelta(days=90)) < timedelta(minutes=1)
+    assert abs((FIXED_NOW - t_min) - timedelta(days=30)) < timedelta(minutes=1)
+    assert abs((t_max - FIXED_NOW) - timedelta(days=90)) < timedelta(minutes=1)
     assert second[1]["pageToken"] == "1" and second[1]["timeMin"] == first[1]["timeMin"]
 
     evs = await _events(db)
@@ -321,7 +338,7 @@ async def test_window_is_pulled_again_daily_and_keeps_history_outside_it(db, gca
     assert "syncToken" in gcal.requests[-1][1]
 
     state = (await load_sync_state(acc.id))["calendar"]
-    day_ago = (datetime.utcnow() - timedelta(days=1, minutes=1)).isoformat()
+    day_ago = (FIXED_NOW - timedelta(days=1, minutes=1)).isoformat()
     await merge_sync_state(acc.id, calendar=dict(state, window_synced_at={"primary": day_ago}))
     gcal.full["primary"] = [[gevent("w1", "2026-10-12T09:00:00Z"), gevent("w1_next", "2026-12-28T09:00:00Z")]]
     gcal.requests.clear()

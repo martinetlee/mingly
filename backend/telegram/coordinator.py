@@ -51,7 +51,10 @@ class RateLimiter:
         self._lock = LoopLock()  # the coordinator singleton is built at import
 
     def flood(self, seconds: int) -> None:
+        before = self.flood_remaining
         self._blocked_until = max(self._blocked_until, time.monotonic() + seconds)
+        logger.info("Rate limiter flood gate set: %ss (was %ss remaining, now %ss)",
+                    seconds, before, self.flood_remaining)
 
     @property
     def flood_remaining(self) -> int:
@@ -62,7 +65,10 @@ class RateLimiter:
         waiting longer than ``max_wait`` seconds."""
         n = max(1, min(n, self.burst))
         if max_wait is not None and self.flood_remaining > max_wait:
+            logger.debug("Rate limiter: flood gate %ss exceeds max_wait %ss; not waiting",
+                         self.flood_remaining, max_wait)
             return False
+        t0 = time.monotonic()
         async with self._lock:
             while True:
                 now = time.monotonic()
@@ -72,10 +78,16 @@ class RateLimiter:
                     self._last = now
                     if self._tokens >= n:
                         self._tokens -= n
+                        waited = time.monotonic() - t0
+                        if waited > 1:
+                            logger.debug("Rate limiter: waited %.1fs for %d token(s)", waited, n)
                         return True
                     wait = (n - self._tokens) / self.rate
                 if max_wait is not None and wait > max_wait:
+                    logger.debug("Rate limiter: wait %.1fs exceeds max_wait %ss; not waiting", wait, max_wait)
                     return False
+                if wait > 1:
+                    logger.debug("Rate limiter: sleeping %.1fs (flood_remaining=%ss)", wait, self.flood_remaining)
                 await asyncio.sleep(wait)
 
 
@@ -114,7 +126,8 @@ class SyncCoordinator:
         run; a deeper request is never answered by a shallower in-flight one.
         """
         key = ("history", conversation_id, offset_seq, topic_id, min_date, limit)
-        return await self._join(key, lambda: self._run(
+        mode = "latest" if offset_seq == 0 and min_date is None else ("backfill" if offset_seq else "since")
+        return await self._join(key, mode, lambda: self._run(
             conversation_id, max_wait,
             lambda client, peer: self._fetch(client, conversation_id, peer, limit, offset_seq, min_date, topic_id),
         ))
@@ -133,29 +146,57 @@ class SyncCoordinator:
         that date."""
         key = ("around", conversation_id, anchor_external_id, date, limit)
         anchor = int(anchor_external_id) if anchor_external_id is not None else None
-        return await self._join(key, lambda: self._run(
+        return await self._join(key, "around", lambda: self._run(
             conversation_id, 10,
             lambda client, peer: self._fetch_around(client, conversation_id, peer, anchor, date, limit),
         ))
 
-    async def _join(self, key: tuple, factory) -> SyncResult:
+    async def _join(self, key: tuple, mode: str, factory) -> SyncResult:
         task = self._inflight.get(key)
         if task is None or task.done():
-            task = spawn(factory(), name=f"sync:{key[0]}:{key[1]}")
+            task = spawn(self._timed(mode, key[1], factory()), name=f"sync:{key[0]}:{key[1]}")
             self._inflight[key] = task
             task.add_done_callback(lambda t: self._inflight.pop(key, None) if self._inflight.get(key) is t else None)
+        else:
+            logger.debug("sync %s conversation %s: joining in-flight run", mode, key[1])
         return await asyncio.shield(task)
+
+    async def _timed(self, mode: str, conversation_id: int, coro) -> SyncResult:
+        t0 = time.monotonic()
+        logger.debug("sync %s conversation %s started (inflight=%d)", mode, conversation_id, len(self._inflight))
+        try:
+            res = await coro
+        except asyncio.CancelledError:
+            logger.info("sync %s conversation %s cancelled after %.2fs", mode, conversation_id, time.monotonic() - t0)
+            raise
+        except Exception:
+            logger.exception("sync %s conversation %s raised after %.2fs", mode, conversation_id,
+                             time.monotonic() - t0)
+            raise
+        elapsed = time.monotonic() - t0
+        log = logger.info if res.status in ("error",) or elapsed >= 10 else logger.debug
+        log(
+            "sync %s conversation %s: %s fetched=%d added=%d updated=%d deleted=%d exhausted=%s flood_wait=%s "
+            "in %.2fs",
+            mode, conversation_id, res.status, res.fetched, res.added, res.updated, res.deleted, res.exhausted,
+            res.flood_wait, elapsed,
+        )
+        return res
 
     async def _run(self, conversation_id, max_wait, body) -> SyncResult:
         async with AsyncSessionLocal() as db:
             conv = await crud.get_conversation(db, conversation_id)
         if conv is None or conv.account is None or conv.account.channel != ids.CHANNEL:
+            logger.debug("sync conversation %s: not a Telegram conversation", conversation_id)
             return SyncResult("not_found", conversation_id, error="Not a Telegram conversation")
         client = await tg_client.connected_client(require=False)
         if client is None:
+            logger.debug("sync conversation %s: Telegram client not connected", conversation_id)
             return SyncResult("unavailable", conversation_id, error="Telegram client not connected")
         # One token up front; _fetch charges one more per extra page fetched.
         if not await self.limiter.acquire(1, max_wait=max_wait):
+            logger.info("sync conversation %s skipped: rate limiter wait exceeds %ss (flood_remaining=%ss)",
+                        conversation_id, max_wait, self.limiter.flood_remaining)
             return SyncResult("skipped", conversation_id, flood_wait=self.limiter.flood_remaining)
         try:
             return await body(client, ids.peer_id_of(conv))
@@ -165,7 +206,7 @@ class SyncCoordinator:
             return SyncResult("error", conversation_id, flood_wait=e.seconds, error=f"FloodWait {e.seconds}s")
         except (ValueError, RPCError) as e:
             # Unresolvable entity, private/banned channel, deleted account…
-            logger.info("sync conversation %s unavailable: %s", conversation_id, e)
+            logger.info("sync conversation %s unavailable: %s: %s", conversation_id, type(e).__name__, e)
             return SyncResult("unavailable", conversation_id, error=str(e))
         except asyncio.CancelledError:
             raise

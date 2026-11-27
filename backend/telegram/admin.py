@@ -5,6 +5,7 @@ Called by ``TelegramConnector``; arguments are stored rows and internal
 identity ids.
 """
 
+import logging
 from datetime import datetime
 from typing import Optional
 
@@ -17,6 +18,9 @@ from backend.serialization import iso_utc
 from backend.telegram import client as tg_client
 from backend.telegram import ids
 from backend.telegram.coordinator import coordinator
+from backend.telegram.oplog import logged
+
+logger = logging.getLogger(__name__)
 
 
 async def _user_id(identity_id: int) -> int:
@@ -24,10 +28,12 @@ async def _user_id(identity_id: int) -> int:
     async with AsyncSessionLocal() as db:
         user_ids = await ids.user_ids_for(db, [identity_id])
     if identity_id not in user_ids:
+        logger.info("Admin action: identity %s has no Telegram user id", identity_id)
         raise NotFound("Telegram user not found")
     return user_ids[identity_id]
 
 
+@logged("admin.promote")
 async def promote(conv: Conversation, identity_id: int, permissions: dict) -> None:
     from telethon.tl.functions.channels import EditAdminRequest
     from telethon.tl.types import ChatAdminRights
@@ -39,6 +45,7 @@ async def promote(conv: Conversation, identity_id: int, permissions: dict) -> No
     ))
 
 
+@logged("admin.demote")
 async def demote(conv: Conversation, identity_id: int) -> None:
     from telethon.tl.functions.channels import EditAdminRequest
     from telethon.tl.types import ChatAdminRights
@@ -59,6 +66,7 @@ async def _edit_banned(conv: Conversation, identity_id: int, rights) -> None:
     ))
 
 
+@logged("admin.ban")
 async def ban(conv: Conversation, identity_id: int) -> None:
     from telethon.tl.types import ChatBannedRights
 
@@ -68,6 +76,7 @@ async def ban(conv: Conversation, identity_id: int) -> None:
     ))
 
 
+@logged("admin.restrict")
 async def restrict(conv: Conversation, identity_id: int, allowed: dict, until: Optional[datetime]) -> None:
     """``allowed``: permission → still allowed; Telegram's banned rights are
     the negation."""
@@ -78,6 +87,7 @@ async def restrict(conv: Conversation, identity_id: int, allowed: dict, until: O
     ))
 
 
+@logged("admin.approve")
 async def approve(conv: Conversation, identity_id: int) -> None:
     from telethon.tl.types import ChatBannedRights
 
@@ -97,6 +107,7 @@ def _invite_out(invite, *, revoked: Optional[bool] = None) -> dict:
     }
 
 
+@logged("admin.list_invite_links")
 async def list_invite_links(conv: Conversation) -> list[dict]:
     from telethon.tl.functions.messages import GetExportedChatInvitesRequest
 
@@ -108,6 +119,7 @@ async def list_invite_links(conv: Conversation) -> list[dict]:
     return [_invite_out(invite) for invite in result.invites]
 
 
+@logged("admin.create_invite_link")
 async def create_invite_link(conv: Conversation, *, expire: Optional[datetime], usage_limit: Optional[int],
                              title: Optional[str], request_needed: bool) -> dict:
     from telethon.tl.functions.messages import ExportChatInviteRequest
@@ -120,6 +132,7 @@ async def create_invite_link(conv: Conversation, *, expire: Optional[datetime], 
     return _invite_out(result, revoked=False)
 
 
+@logged("admin.revoke_invite_link")
 async def revoke_invite_link(conv: Conversation, link: str) -> None:
     from telethon.tl.functions.messages import EditExportedChatInviteRequest
 
@@ -127,6 +140,7 @@ async def revoke_invite_link(conv: Conversation, link: str) -> None:
     await client(EditExportedChatInviteRequest(peer=ids.peer_id_of(conv), link=link, revoked=True))
 
 
+@logged("admin.get_group_settings")
 async def get_group_settings(conv: Conversation) -> dict:
     from telethon.tl.functions.channels import GetFullChannelRequest
     from telethon.tl.functions.messages import GetFullChatRequest
@@ -139,13 +153,17 @@ async def get_group_settings(conv: Conversation) -> dict:
     try:
         about = (await client(GetFullChannelRequest(channel=peer))).full_chat.about or ""
     except Exception:
+        logger.debug("get_group_settings: conversation %s is not a channel; trying basic group", conv.id,
+                     exc_info=True)
         try:
             about = (await client(GetFullChatRequest(chat_id=peer))).full_chat.about or ""
         except Exception:
+            logger.info("get_group_settings: description of conversation %s unavailable", conv.id, exc_info=True)
             about = ""
     return {"title": title, "about": about}
 
 
+@logged("admin.update_group_settings")
 async def update_group_settings(conv: Conversation, *, title: Optional[str], about: Optional[str]) -> list[str]:
     from telethon.tl.functions.channels import EditTitleRequest
     from telethon.tl.functions.messages import EditChatAboutRequest
@@ -162,6 +180,7 @@ async def update_group_settings(conv: Conversation, *, title: Optional[str], abo
     return changes
 
 
+@logged("admin.set_slow_mode")
 async def set_slow_mode(conv: Conversation, seconds: int) -> None:
     from telethon.tl.functions.channels import ToggleSlowModeRequest
 
@@ -169,11 +188,13 @@ async def set_slow_mode(conv: Conversation, seconds: int) -> None:
     await client(ToggleSlowModeRequest(channel=ids.peer_id_of(conv), seconds=seconds))
 
 
+@logged("admin.post_stats")
 async def post_stats(conv: Conversation, limit: int) -> list[dict]:
     """Views / forwards / replies of recent channel posts (shares the history
     rate limiter)."""
     client = await tg_client.connected_client()
     if not await coordinator.limiter.acquire(1, max_wait=30):
+        logger.info("post_stats: conversation %s rate limited (%ss)", conv.id, coordinator.limiter.flood_remaining)
         raise RateLimited(coordinator.limiter.flood_remaining)
     posts = []
     try:
@@ -190,5 +211,6 @@ async def post_stats(conv: Conversation, limit: int) -> list[dict]:
             })
     except FloodWaitError as e:
         coordinator.limiter.flood(e.seconds)
+        logger.info("post_stats: conversation %s FloodWait %ss", conv.id, e.seconds)
         raise RateLimited(e.seconds)
     return posts

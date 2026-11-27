@@ -1,9 +1,12 @@
 import asyncio
+import logging
 from typing import Optional
 
 from backend.llm.base import BaseLLMProvider
 from backend.llm.config import LLMInstanceConfig
 from backend.tasks import spawn
+
+logger = logging.getLogger(__name__)
 
 
 class LLMRegistry:
@@ -22,12 +25,17 @@ class LLMRegistry:
             _close_later(old)
         self._instances[cfg.name] = provider
         self._configs[cfg.name] = cfg
+        logger.info("LLM instance %s name=%s provider=%s model=%s (instances=%d)",
+                    "replaced" if old is not None else "registered", cfg.name, cfg.provider, cfg.model,
+                    len(self._instances))
 
     def remove(self, name: str) -> None:
         old = self._instances.pop(name, None)
         if old is not None:
             _close_later(old)
         self._configs.pop(name, None)
+        if old is not None:
+            logger.info("LLM instance removed name=%s (instances=%d)", name, len(self._instances))
 
     def get(self, name: str) -> BaseLLMProvider:
         """Raises KeyError if name not registered."""
@@ -67,10 +75,12 @@ class LLMRegistry:
             *[inst.health_check() for inst in self._instances.values()],
             return_exceptions=True,
         )
-        return {
+        out = {
             name: (result is True)
             for name, result in zip(self._instances.keys(), results)
         }
+        logger.debug("LLM health check: %d/%d instance(s) healthy", sum(out.values()), len(out))
+        return out
 
     def __len__(self) -> int:
         return len(self._instances)
@@ -81,6 +91,7 @@ def _close_later(provider: BaseLLMProvider) -> None:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        logger.debug("No running loop; replaced LLM instance %s left for GC", provider.instance_name)
         return
     spawn(provider.aclose(), name=f"llm_close:{provider.instance_name}")
 

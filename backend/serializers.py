@@ -2,12 +2,15 @@
 (docs/multichannel/SCHEMA_V2.md, "Payload shapes"). Build payloads only
 through these so the frontend sees one shape per entity."""
 
+import logging
 import json
 from typing import Any, Iterable, Optional
 
 from backend.db import crud
 from backend.db.models import Conversation, Identity, Message, MessageAttachment, Person
 from backend.serialization import iso_utc
+
+logger = logging.getLogger(__name__)
 
 
 def media_url(rel_path: Optional[str]) -> Optional[str]:
@@ -21,6 +24,7 @@ def parse_json(raw: Optional[str]) -> Any:
     try:
         return json.loads(raw)
     except ValueError:
+        logger.debug("Stored JSON column unparseable; treated as empty")
         return None
 
 

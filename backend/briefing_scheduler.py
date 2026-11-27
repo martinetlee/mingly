@@ -36,7 +36,7 @@ def _note_failure(now: datetime) -> None:
     delay = RETRY_BACKOFF_MINUTES[min(_failures, len(RETRY_BACKOFF_MINUTES) - 1)]
     _failures += 1
     _retry_after = now + timedelta(minutes=delay)
-    logger.warning("Briefing scheduler: run failed; retrying in %d min.", delay)
+    logger.warning("Briefing scheduler: run failed (failures=%d); retrying in %d min.", _failures, delay)
 
 
 def _note_success() -> None:
@@ -49,6 +49,7 @@ async def check_and_run(now: datetime | None = None) -> bool:
     """One scheduler tick. Returns True if a run was attempted."""
     now = now or datetime.now()
     if _retry_after is not None and now < _retry_after:
+        logger.debug("Briefing scheduler: in backoff until %s (failures=%d)", _retry_after.isoformat(), _failures)
         return False
     data = prefs.load_prefs()
     sched = data.get("briefing_schedule", "daily")
@@ -61,9 +62,11 @@ async def check_and_run(now: datetime | None = None) -> bool:
     if existing is None and not llm_configured(LLM_ROLE):
         # Not an error: wait quietly and run on the first tick after a model
         # is configured (briefing_last_run stays unset, so it is still due).
+        logger.debug("Briefing scheduler: due but no LLM configured for role %s; waiting", LLM_ROLE)
         return False
     if existing is not None:
         job = existing  # a manual run is in progress — its success counts
+        logger.info("Briefing scheduler: due; joining the running briefing job %s", existing.id)
     else:
         logger.info("Briefing scheduler: auto-run triggered (schedule=%s, days=%d).", sched, days)
         job, _ = start_briefing_job(days, trigger="scheduled")
@@ -71,10 +74,13 @@ async def check_and_run(now: datetime | None = None) -> bool:
         outcome = await asyncio.shield(job.task)
     except asyncio.CancelledError:
         if job.task.cancelled():
+            logger.info("Briefing scheduler: briefing job %s was cancelled", job.id)
             _note_failure(now)
             return True
         raise
     if outcome is not None and outcome.succeeded:
+        if _failures:
+            logger.info("Briefing scheduler: run succeeded after %d failure(s)", _failures)
         _note_success()
     else:
         _note_failure(now)

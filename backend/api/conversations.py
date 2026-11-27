@@ -183,7 +183,10 @@ async def _mirror(conv: Conversation, what: str, call) -> None:
     try:
         await call(connector)
     except Exception as e:
-        logger.warning("Failed to sync %s to %s: %s", what, connector.display_name, e)
+        logger.warning(
+            "Failed to sync %s of conversation %s to %s: %s", what, conv.id, connector.display_name, type(e).__name__,
+            exc_info=True,
+        )
 
 
 @router.post("/{conversation_id}/hide")
@@ -216,7 +219,10 @@ async def mark_read(conversation_id: int, db: AsyncSession = Depends(get_db)):
         try:
             await connector.mark_read(conv)
         except Exception as e:
-            logger.warning("Failed to send read state to %s: %s", connector.display_name, e)
+            logger.warning(
+                "Failed to send read state of conversation %s to %s: %s", conv.id, connector.display_name,
+                type(e).__name__, exc_info=True,
+            )
     return {"success": True}
 
 
@@ -496,6 +502,7 @@ async def send_typing(conversation_id: int, db: AsyncSession = Depends(get_db)):
     except (HTTPException, DomainError):
         raise
     except Exception as e:
+        logger.warning("Typing indicator failed for conversation %s: %s", conv.id, type(e).__name__, exc_info=True)
         return {"success": False, "error": str(e)}
 
 

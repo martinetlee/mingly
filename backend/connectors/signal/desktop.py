@@ -27,6 +27,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import shutil
 import sqlite3
 import struct
@@ -37,6 +38,8 @@ from typing import Any, Iterator, Optional
 
 from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ROOT = Path.home() / "Library" / "Application Support" / "Signal"
 # Electron names the item "<app> Safe Storage"; its account has been "<app>"
@@ -85,7 +88,9 @@ class DesktopInstall:
 def detect(root: Optional[Path] = None) -> Optional[DesktopInstall]:
     """Signal Desktop's data on this Mac, or None (stat only, reads nothing)."""
     install = DesktopInstall(root or DEFAULT_ROOT)
-    return install if install.db.is_file() and install.config.is_file() else None
+    found = install.db.is_file() and install.config.is_file()
+    logger.debug("Signal Desktop data %s", "found" if found else "not found")
+    return install if found else None
 
 
 # ── The database key ─────────────────────────────────────────────────────────
@@ -98,8 +103,10 @@ def _keychain_password() -> bytes:
             capture_output=True, timeout=120,
         )
     except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("Keychain query for Signal Desktop's key failed", exc_info=True)
         raise DesktopImportError(f"Couldn't ask the Keychain for Signal's key: {e}")
     if out.returncode != 0:
+        logger.info("Keychain query for Signal Desktop's key exited %s", out.returncode)
         err = (out.stderr or b"").decode(errors="replace").strip()
         if out.returncode == 44 or "could not be found" in err:
             raise DesktopImportError("Signal Desktop's key isn't in the Keychain (open Signal Desktop once, then retry)")
@@ -118,6 +125,7 @@ def decrypt_safe_storage(blob: bytes, password: bytes) -> str:
         unpadder = sym_padding.PKCS7(128).unpadder()
         return (unpadder.update(padded) + unpadder.finalize()).decode()
     except (ValueError, UnicodeDecodeError):
+        logger.info("Signal Desktop safeStorage key did not decrypt (padding/encoding)")
         raise DesktopImportError("Couldn't decrypt Signal Desktop's key (the Keychain password doesn't match)")
 
 
@@ -127,9 +135,11 @@ def database_key(install: DesktopInstall, keychain=None) -> bytes:
     try:
         config = json.loads(install.config.read_text())
     except (OSError, ValueError) as e:
+        logger.warning("Signal Desktop config.json unreadable", exc_info=True)
         raise DesktopImportError(f"Couldn't read Signal Desktop's settings: {e}")
     hex_key = config.get("key")
     if not hex_key and config.get("encryptedKey"):
+        logger.info("Signal Desktop key is safeStorage-encrypted; asking the Keychain")
         password = keychain() if keychain is not None else _keychain_password()
         hex_key = decrypt_safe_storage(bytes.fromhex(config["encryptedKey"]), password)
     if not isinstance(hex_key, str) or len(hex_key) != 64:
@@ -215,6 +225,9 @@ def decrypt_database(src: Path, wal: Optional[Path], key: bytes, dest: Path) -> 
     hkey = _hmac_key(key, data[:_SALT])
     frames, db_pages = committed_wal_pages(wal.read_bytes()) if wal is not None and wal.is_file() else ({}, None)
     n_pages = db_pages or len(data) // PAGE_SIZE
+    logger.info(
+        "Decrypting Signal Desktop database: %d page(s), %d committed WAL page(s)", n_pages, len(frames),
+    )
     with open(dest, "wb") as out:
         for pgno in range(1, n_pages + 1):
             raw = frames.get(pgno)
@@ -357,6 +370,7 @@ class DesktopReader:
         try:
             value = json.loads(row["json"]).get("value")
         except (ValueError, AttributeError):
+            logger.debug("Signal Desktop item %s unreadable", key, exc_info=True)
             return None
         return value if isinstance(value, str) else None
 
@@ -379,6 +393,7 @@ class DesktopReader:
             try:
                 data = json.loads(r["json"]) if r["json"] else {}
             except ValueError:
+                logger.debug("Signal Desktop conversation row %s: JSON unreadable", r["id"])
                 data = {}
             for c in extra:
                 if r[c] is not None:
@@ -461,7 +476,7 @@ class DesktopReader:
             try:
                 text = self.read_attachment(long).decode("utf-8", errors="replace")
             except (DesktopImportError, OSError):
-                pass  # the stored preview body is still there
+                logger.debug("Signal Desktop long-message attachment unreadable; using the preview", exc_info=True)
         ranges = [r for r in data.get("bodyRanges") or [] if isinstance(r, dict) and r.get("mentionAci")]
         if text and ranges:
             for r in sorted(ranges, key=lambda r: r.get("start", 0), reverse=True):
@@ -485,6 +500,7 @@ class DesktopReader:
             try:
                 data = json.loads(r["json"]) if r["json"] else {}
             except ValueError:
+                logger.debug("Signal Desktop message row %s: JSON unreadable; skipped", r["id"])
                 continue
             for c in wanted:
                 if r[c] is not None:

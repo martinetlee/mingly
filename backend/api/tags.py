@@ -1,3 +1,4 @@
+import logging
 import json
 import re
 from typing import Optional
@@ -9,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.api.lookups import conversation_or_404
 from backend.db import crud
 from backend.db.database import get_db
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -181,6 +184,7 @@ async def suggest_tags(conversation_id: int, db: AsyncSession = Depends(get_db))
         try:
             provider = get_provider()
         except LLMUnavailable:
+            logger.debug("Tag suggestions skipped: no LLM configured")
             return []
         response = await provider.complete(
             [
@@ -195,6 +199,7 @@ async def suggest_tags(conversation_id: int, db: AsyncSession = Depends(get_db))
         # Extract JSON array from response (handle markdown code blocks)
         match = re.search(r"\[.*\]", raw, re.DOTALL)
         if not match:
+            logger.info("Tag suggestions: LLM reply had no JSON array (%d chars)", len(raw))
             return []
 
         suggestions = json.loads(match.group())
@@ -211,7 +216,9 @@ async def suggest_tags(conversation_id: int, db: AsyncSession = Depends(get_db))
             if color not in valid_colors:
                 color = "slate"
             result.append({"name": name, "color": color, "reason": reason})
+        logger.debug("Tag suggestions: %d valid of %d proposed", len(result), len(suggestions))
         return result[:3]
 
     except Exception:
+        logger.warning("Tag suggestions failed", exc_info=True)
         return []

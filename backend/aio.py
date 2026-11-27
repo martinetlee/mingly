@@ -18,7 +18,10 @@ at import time; ``tests/test_aio.py`` scans the backend for it.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Callable, Generic, Optional, TypeVar
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -44,6 +47,7 @@ class LoopLocal(Generic[T]):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            logger.debug("No running loop: loop-bound value unavailable")
             return None
         return self._value if self._loop is loop else None
 

@@ -43,7 +43,7 @@ async def translate_message(
         if isinstance(parsed, dict) and "translation" in parsed:
             return str(parsed["translation"])
     except (json.JSONDecodeError, ValueError):
-        pass
+        logger.debug("Translation reply is plain text (not JSON)")
 
     # Strip surrounding quotes if present
     if (result.startswith('"') and result.endswith('"')) or \
@@ -51,6 +51,7 @@ async def translate_message(
         result = result[1:-1]
 
     if not result:
+        logger.warning("Translation returned an empty reply provider=%s model=%s", response.provider, response.model)
         raise LLMError("Empty translation response", provider=response.provider)
 
     return result
