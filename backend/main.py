@@ -194,6 +194,10 @@ if __name__ == "__main__":
 
     set_focus_callback(lambda: (window.restore(), window.show()))
 
+    # Cmd+W / the close button minimize to the Dock; Cmd+Q quits.
+    from backend.window_close import minimize_on_close
+    window.events.closing += minimize_on_close(window)
+
     # Register the window so notification clicks can navigate to chats
     from backend.notify import set_webview_window
     set_webview_window(window)
