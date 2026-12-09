@@ -27,7 +27,7 @@ AGENT_MAX_TOKENS = 2048
 
 
 SYSTEM_PROMPT = (
-    "You are an intelligent assistant for Common Defense, a personal relationship manager. "
+    "You are an intelligent assistant for Mingly, a personal relationship manager. "
     "You have access to tools that let you search the user's chats and messages (Telegram and "
     "other channels). "
     "Use your tools to answer questions accurately — look up information before responding. "

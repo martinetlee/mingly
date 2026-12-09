@@ -184,7 +184,7 @@ if __name__ == "__main__":
             return None
 
     window = webview.create_window(
-        "Common Defense",
+        "Mingly",
         f"http://{API_HOST}:{API_PORT}",
         width=1280,
         height=800,

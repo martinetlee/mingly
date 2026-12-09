@@ -142,12 +142,12 @@ cd ..
 bash build_app.sh
 ```
 
-This builds the React frontend and packages everything into `dist/Common Defense.app`.
+This builds the React frontend and packages everything into `dist/Mingly.app`.
 
 ### 3. Launch
 
 ```bash
-open "dist/Common Defense.app"
+open dist/Mingly.app
 # or just double-click it in Finder
 ```
 

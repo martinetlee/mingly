@@ -83,7 +83,7 @@ export default function ShieldTab() {
       <Section
         title="Cloud Sync"
         className="mb-8"
-        description="Connect to the Common Defense cloud to receive pipeline updates, scam signatures, and scenario libraries. Your scan results and reports will be synced to improve detection for all users."
+        description="Connect to the Mingly cloud to receive pipeline updates, scam signatures, and scenario libraries. Your scan results and reports will be synced to improve detection for all users."
       >
         <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); void save.run() }}>
           <div>
@@ -91,7 +91,7 @@ export default function ShieldTab() {
             <input
               id="shield-cloud-url"
               type="url"
-              placeholder="https://api.shield.commondefense.app/v1"
+              placeholder="https://shield.example.com/v1"
               value={cloudUrl}
               onChange={(e) => setCloudUrl(e.target.value)}
               className={fieldClass}

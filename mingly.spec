@@ -91,7 +91,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='Common Defense',
+    name='Mingly',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -112,17 +112,17 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='Common Defense',
+    name='Mingly',
 )
 
 app = BUNDLE(
     coll,
-    name='Common Defense.app',
+    name='Mingly.app',
     icon='assets/icon.icns',
-    bundle_identifier='com.commondefense.app',
+    bundle_identifier='com.mingly.app',
     info_plist={
         'NSHighResolutionCapable': True,
-        'CFBundleDisplayName': 'Common Defense',
+        'CFBundleDisplayName': 'Mingly',
         'CFBundleShortVersionString': '0.1.0',
         'NSAppTransportSecurity': {
             'NSAllowsLocalNetworking': True,

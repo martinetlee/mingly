@@ -335,7 +335,7 @@ export default function ModelSection() {
   return (
     <Section
       title="AI Models"
-      description="Select the orchestrator model that powers AI features in Common Defense."
+      description="Select the orchestrator model that powers AI features in Mingly."
       className="mb-8"
     >
       <Card>
